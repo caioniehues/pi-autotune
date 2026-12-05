@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // A deterministic stand-in for `pi --mode json`, for testing the engine without models.
 // It plays every role from the prompt it gets and emits pi-shaped JSON events.
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -8,6 +9,11 @@ import { join } from "node:path";
 const prompt = process.argv[process.argv.length - 1];
 const agent = process.env.PI_CODING_AGENT_DIR;
 const cwd = process.cwd();
+// FAKE_PI_HANG=<file>: once that file exists, start a child in its own session and never finish.
+if (process.env.FAKE_PI_HANG && existsSync(process.env.FAKE_PI_HANG)) {
+	spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+	await new Promise(() => setInterval(() => {}, 1000));
+}
 const out = (o) => process.stdout.write(`${JSON.stringify(o)}\n`);
 const read = (p) => (existsSync(p) ? readFileSync(p, "utf8") : "");
 const write = (p, t) => {

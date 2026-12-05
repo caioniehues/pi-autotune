@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { Effect, Exit, Scope } from "effect";
+import { Cause, Effect, Exit, Fiber, Scope } from "effect";
 import { DEFAULTS, type Paths } from "../src/config.ts";
 import { Job } from "../src/engine.ts";
 import { runJob } from "../src/job.ts";
@@ -237,4 +237,67 @@ test("a whole job: learns from a task, proposes an overlay, measures it on a hel
 	assert.match(r.report, /## Held-out check \(1 runs per arm[\s\S]*\| h1 \| 0% \(0\/1\) \| 100% \(1\/1\) \|/);
 	assert.match(r.report, /## Does the library improve the improvement\?/);
 	assert.ok(!existsSync(join(paths.work, "job-whole", "scratch")), "scratch folders are removed");
+});
+
+/** Processes that carry `token` in their environment. */
+function withToken(token: string): number[] {
+	const out: number[] = [];
+	for (const pid of readdirSync("/proc").filter((n) => /^\d+$/.test(n))) {
+		try {
+			if (readFileSync(`/proc/${pid}/environ`, "utf8").includes(`FAKE_PI_TOKEN=${token}`)) out.push(Number(pid));
+		} catch {
+			/* gone, or not ours */
+		}
+	}
+	return out;
+}
+
+test("stopping a job in any stage kills its pi processes, removes its scratch folders and logs the stop", async () => {
+	for (const stage of ["reference", "propose", "probe", "compose", "reflect", "merge", "verify"]) {
+		const root = tmp();
+		const agent = tmp();
+		writeFileSync(join(agent, "settings.json"), "{}");
+		const paths: Paths = { agentDir: agent, state: join(agent, "pi-autotune"), work: tmp() };
+		const tasks = loadFolderTasks([task(root, "t1", "Write a script. DISCOVER\n")]);
+		const verifyTasks = loadFolderTasks([task(root, "h1", "Write another script.\n")]);
+		const hang = join(root, "hang");
+		const token = `${stage}-${process.pid}-${Date.now()}`;
+		process.env.FAKE_PI_HANG = hang;
+		process.env.FAKE_PI_TOKEN = token;
+		const fiber = Effect.runFork(
+			runJob(
+				{
+					jobId: "job-stop",
+					paths,
+					config: { ...DEFAULTS, concurrency: { fake: 1 }, piCommand: [process.execPath, FAKE] },
+					worker: "fake/worker",
+					improver: "fake/improver",
+					routes: [],
+					tasks,
+					verifyTasks,
+					runs: 1,
+					frozen: Object.fromEntries(verifyTasks.map((t) => [t.id, t.fingerprint()])),
+				},
+				{ log: () => {}, stage: (s) => s === stage && writeFileSync(hang, ""), task: () => {} },
+			).pipe(Effect.provide(AppLayer)),
+		);
+		try {
+			const t0 = Date.now();
+			while (withToken(token).length < 2) {
+				assert.ok(Date.now() - t0 < 20_000, `${stage}: no hanging pi process appeared`);
+				await new Promise((r) => setTimeout(r, 20));
+			}
+			await Effect.runPromise(Fiber.interrupt(fiber));
+			const exit = await Effect.runPromise(Fiber.await(fiber));
+			assert.ok(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause), `${stage}: the job ends as interrupted`);
+			assert.deepEqual(withToken(token), [], `${stage}: no pi process or child is left`);
+			assert.ok(!existsSync(join(paths.work, "job-stop", "scratch")), `${stage}: scratch folders are removed`);
+			const ledger = readFileSync(join(paths.state, "ledger.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+			assert.equal(ledger.at(-1).stage, "job-error", `${stage}: the stop is logged`);
+		} finally {
+			for (const pid of withToken(token)) process.kill(pid, "SIGKILL");
+			delete process.env.FAKE_PI_HANG;
+			delete process.env.FAKE_PI_TOKEN;
+		}
+	}
 });
