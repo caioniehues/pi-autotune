@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -13,9 +12,10 @@ import * as Limiter from "../src/proxy.ts";
 import { AppLayer, type AppServices } from "../src/runtime.ts";
 import { loadFolderTasks } from "../src/tasks.ts";
 import { ablateLibrary } from "../src/verify.ts";
+import { tempDirs } from "./tmp.ts";
 
 const FAKE = join(dirname(fileURLToPath(import.meta.url)), "fake-pi.mjs");
-const tmp = () => mkdtempSync(join(tmpdir(), "pi-autotune-eng-"));
+const tmp = tempDirs("pi-autotune-eng-");
 const go = <A, E>(e: Effect.Effect<A, E, AppServices>) => Effect.runPromise(e.pipe(Effect.provide(AppLayer)));
 
 function task(root: string, name: string, text: string): string {

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
@@ -30,8 +30,9 @@ import { learnTask, loadFolderTasks, readSession, sessionPrompt } from "../src/t
 import { captureStart, loadSnap, reconstructStart, snapDir } from "../src/snapshot.ts";
 import { absolutizeLocalPaths } from "../src/agentdir.ts";
 import { readTree, treeDiff } from "../src/tree.ts";
+import { tempDirs } from "./tmp.ts";
 
-const tmp = () => mkdtempSync(join(tmpdir(), "pi-autotune-test-"));
+const tmp = tempDirs("pi-autotune-test-");
 /** Run an effect with the app's services; resources it opens close when it ends. */
 const go = <A, E>(e: Effect.Effect<A, E, AppServices | Scope.Scope>) => Effect.runPromise(Effect.scoped(e).pipe(Effect.provide(AppLayer)));
 const V = { forbidden: new Set<string>(), existingSkills: new Set<string>(), alwaysOnMax: 4000 };
