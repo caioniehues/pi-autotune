@@ -190,3 +190,5 @@ pi -e ./src/index.ts
 git config core.hooksPath .githooks   # once per clone: check each commit's staged files
 scripts/sandbox.sh up --fake          # an isolated pi config for trying /learn by hand; see its header
 ```
+
+Reviews check changes against [CODING_STANDARDS.md](CODING_STANDARDS.md).
