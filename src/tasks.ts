@@ -4,7 +4,10 @@ import { parseEvents } from "./events.ts";
 import { HEAVY, type EditCall, type SnapMeta, snapDir } from "./snapshot.ts";
 import { definedNames, distinctiveNames } from "./surface.ts";
 import { readTree, treeDiff } from "./tree.ts";
-import { mkdirp, readJson, rmrf, runProc, sha256 } from "./util.ts";
+import { Effect } from "effect";
+import type { ChildProcessSpawner } from "effect/process/ChildProcessSpawner";
+import { run } from "./proc.ts";
+import { readJson, rmrf, sha256 } from "./util.ts";
 
 export interface Score {
 	passed: number;
@@ -19,17 +22,17 @@ export interface Task {
 	title: string;
 	prompt: string;
 	/** Create the agent's workspace under `dst`; returns the directory the agent starts in. */
-	prepareWorkspace(dst: string): Promise<string>;
+	prepareWorkspace(dst: string): Effect.Effect<string, never, ChildProcessSpawner>;
 	/** Read-only copy of the task's inputs for the editors (no grader material). */
-	sourceForEditors(dst: string): Promise<void>;
+	sourceForEditors(dst: string): Effect.Effect<void, never, ChildProcessSpawner>;
 	/** What a run changed, as a unified diff. */
-	deliverable(workspaceRoot: string): Promise<string>;
+	deliverable(workspaceRoot: string): Effect.Effect<string, never, ChildProcessSpawner>;
 	/** Strings that must never appear in any model's context (grader paths). */
 	hiddenMarkers: string[];
-	/** Retrospective grader, only for --verify reports. Never steers anything. */
-	check?: (workspaceRoot: string) => Promise<Score | null>;
+	/** Retrospective grader, only for --verify reports. Never steers anything. Null: no grade. */
+	check?: (workspaceRoot: string) => Effect.Effect<Score | null, never, ChildProcessSpawner>;
 	/** Distinctive names from this task's inputs, for the generality tripwire. */
-	names(touched: string[]): Promise<string[]>;
+	names(touched: string[]): string[];
 	/** Content hash of everything the task consists of (frozen held-out sets). */
 	fingerprint(): string;
 	/** The user's original interactive session as a trajectory, when the task came from one. */
@@ -101,35 +104,36 @@ function folderTask(dir: string): Task {
 		title: `${basename(dir)}: ${prompt.split("\n").find((l) => l.trim())?.slice(0, 80) ?? ""}`,
 		prompt: `${prompt.trim()}\n\nWork in the current directory.`,
 		hiddenMarkers: [...markers],
-		async prepareWorkspace(dst) {
-			rmrf(dst);
-			cpSync(ws, dst, { recursive: true });
-			return dst;
-		},
-		async sourceForEditors(dst) {
-			cpSync(ws, dst, { recursive: true, filter: (s) => !isNoise(relative(ws, s)) });
-		},
-		async deliverable(root) {
-			const strip = (t: Record<string, string>) => Object.fromEntries(Object.entries(t).filter(([k]) => !isNoise(k)));
-			return treeDiff(strip(readTree(ws)), strip(readTree(root))) || "(no changes)";
-		},
+		prepareWorkspace: (dst) =>
+			Effect.sync(() => {
+				rmrf(dst);
+				cpSync(ws, dst, { recursive: true });
+				return dst;
+			}),
+		sourceForEditors: (dst) => Effect.sync(() => cpSync(ws, dst, { recursive: true, filter: (s) => !isNoise(relative(ws, s)) })),
+		deliverable: (root) =>
+			Effect.sync(() => {
+				const strip = (t: Record<string, string>) => Object.fromEntries(Object.entries(t).filter(([k]) => !isNoise(k)));
+				return treeDiff(strip(readTree(ws)), strip(readTree(root))) || "(no changes)";
+			}),
 		check: checkCmd
-			? async (root) => {
-					const [c, ...a] = checkCmd;
-					const r = await runProc(c, [...a, root], { cwd: dir, timeoutMs: 300_000 });
-					const last = r.stdout.trim().split("\n").pop() ?? "";
-					try {
-						const j = JSON.parse(last) as { passed?: number; total?: number };
-						if (typeof j.passed === "number" && typeof j.total === "number" && j.total > 0)
-							return { passed: j.passed, total: j.total, detail: r.stdout.slice(-2000) };
-					} catch {
-						/* exit-code grader */
-					}
-					if (r.code === null) return null;
-					return { passed: r.code === 0 ? 1 : 0, total: 1, detail: (r.stdout + r.stderr).slice(-2000) };
-				}
+			? (root) =>
+					Effect.gen(function* () {
+						const [c, ...a] = checkCmd;
+						const r = yield* run(c, [...a, root], { cwd: dir, timeoutMs: 300_000 });
+						const last = r.stdout.trim().split("\n").pop() ?? "";
+						try {
+							const j = JSON.parse(last) as { passed?: number; total?: number };
+							if (typeof j.passed === "number" && typeof j.total === "number" && j.total > 0)
+								return { passed: j.passed, total: j.total, detail: r.stdout.slice(-2000) };
+						} catch {
+							/* exit-code grader */
+						}
+						if (r.code === null) return null;
+						return { passed: r.code === 0 ? 1 : 0, total: 1, detail: (r.stdout + r.stderr).slice(-2000) };
+					})
 			: undefined,
-		async names() {
+		names() {
 			const files = listFiles(ws, isNoise);
 			const names = files.map((f) => basename(f));
 			for (const f of files) {
@@ -246,27 +250,28 @@ function textTree(dir: string): Record<string, string> {
 export function learnTask(rec: SessionRecord, snap: SnapMeta, work: string): Task {
 	const sd = snapDir(work, snap.sessionId);
 	const name = basename(snap.cwd).replace(/[^A-Za-z0-9_.-]/g, "_") || "session";
-	const git = async (args: string[]) => {
-		const r = await runProc("git", args, { timeoutMs: 120_000 });
-		if (r.code !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr.trim()}`);
-		return r;
-	};
-	const prepare = async (dst: string): Promise<string> => {
-		rmrf(dst);
-		if (snap.kind === "git") {
-			// A clone, never a worktree: nothing is written into the user's repository, and the
-			// remote is removed so a replayed request cannot push anywhere.
-			await git(["clone", "--quiet", "--shared", "--no-checkout", snap.root!, dst]);
-			await git(["-C", dst, "checkout", "--quiet", "--detach", snap.head!]);
-			await git(["-C", dst, "remote", "remove", "origin"]);
-			const patch = join(sd, "uncommitted.patch");
-			if (existsSync(patch) && statSync(patch).size) await git(["-C", dst, "apply", "--binary", "--whitespace=nowarn", patch]);
-			if (existsSync(join(sd, "untracked"))) cpSync(join(sd, "untracked"), dst, { recursive: true });
-			return snap.sub ? join(dst, snap.sub) : dst;
-		}
-		cpSync(join(sd, "files"), dst, { recursive: true });
-		return dst;
-	};
+	// A failed git command is a defect: the snapshot was checked when it was taken.
+	const git = (args: string[]) =>
+		Effect.flatMap(run("git", args, { timeoutMs: 120_000 }), (r) =>
+			r.code === 0 ? Effect.succeed(r) : Effect.die(new Error(`git ${args.join(" ")}: ${r.stderr.trim()}`)),
+		);
+	const prepare = (dst: string): Effect.Effect<string, never, ChildProcessSpawner> =>
+		Effect.gen(function* () {
+			rmrf(dst);
+			if (snap.kind === "git") {
+				// A clone, never a worktree: nothing is written into the user's repository, and the
+				// remote is removed so a replayed request cannot push anywhere.
+				yield* git(["clone", "--quiet", "--shared", "--no-checkout", snap.root!, dst]);
+				yield* git(["-C", dst, "checkout", "--quiet", "--detach", snap.head!]);
+				yield* git(["-C", dst, "remote", "remove", "origin"]);
+				const patch = join(sd, "uncommitted.patch");
+				if (existsSync(patch) && statSync(patch).size) yield* git(["-C", dst, "apply", "--binary", "--whitespace=nowarn", patch]);
+				if (existsSync(join(sd, "untracked"))) cpSync(join(sd, "untracked"), dst, { recursive: true });
+				return snap.sub ? join(dst, snap.sub) : dst;
+			}
+			cpSync(join(sd, "files"), dst, { recursive: true });
+			return dst;
+		});
 	return {
 		id: `${name}-${rec.id.slice(-8)}`,
 		kind: "session",
@@ -275,19 +280,17 @@ export function learnTask(rec: SessionRecord, snap: SnapMeta, work: string): Tas
 		hiddenMarkers: [],
 		original: rec.trajectory,
 		prepareWorkspace: prepare,
-		async sourceForEditors(dst) {
-			await prepare(dst);
-			rmrf(join(dst, ".git"));
-		},
-		async deliverable(root) {
-			if (snap.kind === "git") {
-				await runProc("git", ["-C", root, "add", "-A", "-N", "."], { timeoutMs: 60_000 });
-				const d = await runProc("git", ["-C", root, "diff", "--no-color", "--no-ext-diff", "--", ".", ...HEAVY_SPECS], { timeoutMs: 60_000 });
-				return d.stdout.trim() ? d.stdout : "(no changes)";
-			}
-			return treeDiff(textTree(join(sd, "files")), textTree(root)) || "(no changes)";
-		},
-		async names(touched) {
+		sourceForEditors: (dst) => Effect.andThen(prepare(dst), Effect.sync(() => rmrf(join(dst, ".git")))),
+		deliverable: (root) =>
+			Effect.gen(function* () {
+				if (snap.kind === "git") {
+					yield* run("git", ["-C", root, "add", "-A", "-N", "."], { timeoutMs: 60_000 });
+					const d = yield* run("git", ["-C", root, "diff", "--no-color", "--no-ext-diff", "--", ".", ...HEAVY_SPECS], { timeoutMs: 60_000 });
+					return d.stdout.trim() ? d.stdout : "(no changes)";
+				}
+				return treeDiff(textTree(join(sd, "files")), textTree(root)) || "(no changes)";
+			}),
+		names(touched) {
 			const names: string[] = [];
 			const base = snap.kind === "git" ? null : join(sd, "files");
 			for (const rel of touched) {

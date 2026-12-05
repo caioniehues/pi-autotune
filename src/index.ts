@@ -1,5 +1,6 @@
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { join } from "node:path";
+import { Cause, Effect, Exit, Fiber, ManagedRuntime } from "effect";
 import { configHash } from "./agentdir.ts";
 import { type Args, parseArgs, USAGE } from "./args.ts";
 import { type Config, loadConfig, loadInstalled, paths, saveConfig } from "./config.ts";
@@ -9,7 +10,9 @@ import { familiarModels, searchModels } from "./pick.ts";
 import { type PickerState, rankModels, renderPicker } from "./picker.ts";
 import { CHILD_ENV } from "./pi.ts";
 import { Library } from "./library.ts";
-import { Limiter, looksLocal } from "./proxy.ts";
+import * as Limiter from "./proxy.ts";
+import { looksLocal } from "./proxy.ts";
+import { AppLayer, type AppServices } from "./runtime.ts";
 import { captureStart, loadSnap, reconstructStart } from "./snapshot.ts";
 import { learnTask, loadFolderTasks, readSession, type Task } from "./tasks.ts";
 import { type Tree, treeDiff, treesEqual } from "./tree.ts";
@@ -22,7 +25,10 @@ export default function (pi: ExtensionAPI) {
 	if (process.env[CHILD_ENV]) return;
 
 	let ui: ExtensionContext | undefined; // the newest context; old ones go stale on session switch
-	let running: { job: string; abort: AbortController } | undefined;
+	let running: { job: string; fiber: Fiber.Fiber<void, unknown> } | undefined;
+	// Started on first use: child processes, the limiter's HTTP client.
+	let rt: ManagedRuntime.ManagedRuntime<AppServices, never> | undefined;
+	const runtime = () => (rt ??= ManagedRuntime.make(AppLayer));
 	let snapping: Promise<unknown> | undefined;
 	const log: string[] = [];
 	const prog: Progress = { task: "", taskNo: 0, tasks: 0, steps: [], stage: "", detail: "", started: 0, stageStarted: 0, state: "running" };
@@ -37,8 +43,15 @@ export default function (pi: ExtensionAPI) {
 		const fresh = !sm.getEntries().some((e) => e.type === "message");
 		const id = sm.getSessionId();
 		if (fresh && id && sm.getSessionFile()) {
-			snapping = captureStart(paths(getAgentDir()).work, id, ctx.cwd).catch(() => undefined);
+			snapping = runtime().runPromise(captureStart(paths(getAgentDir()).work, id, ctx.cwd)).catch(() => undefined);
 		}
+	});
+	pi.on("session_shutdown", async (e) => {
+		// Quitting: stop the job's pi processes too, then release the runtime.
+		if (e.reason !== "quit") return;
+		if (running) await Effect.runPromise(Fiber.interrupt(running.fiber));
+		await rt?.dispose();
+		rt = undefined;
 	});
 	pi.on("before_agent_start", async () => {
 		// The first request must not change files before the starting state is saved.
@@ -131,8 +144,8 @@ export default function (pi: ExtensionAPI) {
 			if (args.sub === "help") return void ctx.ui.notify(USAGE, "info");
 			if (args.sub === "stop") {
 				if (!running) return void ctx.ui.notify("Nothing is running.", "info");
-				running.abort.abort();
-				return void ctx.ui.notify("Stopping after the current step…", "info");
+				Effect.runFork(Fiber.interrupt(running.fiber));
+				return void ctx.ui.notify("Stopping…", "info");
 			}
 			if (args.sub === "undo") {
 				if (running) return void ctx.ui.notify('Learning is still running. Stop it first with "/learn stop".', "info");
@@ -175,7 +188,7 @@ export default function (pi: ExtensionAPI) {
 					if (!file) return void ctx.ui.notify("This session isn't saved (--no-session), so there is nothing to learn from.", "warning");
 					const rec = readSession(file);
 					if (!rec.prompts.length) return void ctx.ui.notify("Nothing to learn yet: give pi a task first, then /learn.", "info");
-					const snap = loadSnap(p.work, rec.id) ?? (await reconstructStart(p.work, rec.id, rec.cwd, rec.started, rec.edits, rec.writes));
+					const snap = loadSnap(p.work, rec.id) ?? (await runtime().runPromise(reconstructStart(p.work, rec.id, rec.cwd, rec.started, rec.edits, rec.writes)));
 					notes = snap.notes;
 					sessionModel = rec.model;
 					tasks = [learnTask(rec, snap, p.work)];
@@ -227,8 +240,6 @@ export default function (pi: ExtensionAPI) {
 			const libEntries = new Library(join(p.state, "library")).entries().length;
 			const workerRuns = tasks.length * 4 + verifyTasks.length * (runs * 2 + (libEntries ? 7 + runs * 2 : 0));
 			const jobId = `job-${stamp()}`;
-			const abort = new AbortController();
-			running = { job: jobId, abort };
 			log.length = 0;
 			ctx.ui.notify(
 				[
@@ -243,14 +254,22 @@ export default function (pi: ExtensionAPI) {
 				"info",
 			);
 			const frozen = Object.fromEntries(verifyTasks.map((t) => [t.id, t.fingerprint()]));
-			void runJob({ jobId, p, config, worker, improver, routes, tasks, verifyTasks, runs, frozen, abort }).finally(() => {
-				running = undefined;
-				unmountWidget();
-			});
+			const fiber = runtime().runFork(
+				runJob({ jobId, p, config, worker, improver, routes, tasks, verifyTasks, runs, frozen }).pipe(
+					Effect.ensuring(
+						Effect.sync(() => {
+							running = undefined;
+							unmountWidget();
+						}),
+					),
+				),
+			);
+			running = { job: jobId, fiber };
 		},
 	});
 
-	async function runJob(o: {
+	/** One job. Interrupting it (/learn stop) kills its runs and leaves the user's pi untouched. */
+	function runJob(o: {
 		jobId: string;
 		p: ReturnType<typeof paths>;
 		config: Config;
@@ -261,66 +280,74 @@ export default function (pi: ExtensionAPI) {
 		verifyTasks: Task[];
 		runs: number;
 		frozen: Record<string, string>;
-		abort: AbortController;
-	}): Promise<void> {
-		const limiter = new Limiter((prov) => o.config.concurrency[prov] ?? 1);
+	}) {
 		const owned: Tree = loadInstalled(o.p)?.overlay ?? {};
-		const job = new Job(o.jobId, {
-			paths: o.p,
-			config: o.config,
-			worker: o.worker,
-			improver: o.improver,
-			limiter,
-			routes: o.routes,
-			owned,
-			signal: o.abort.signal,
-			log: (line) => {
-				log.push(`  ${line}`);
-				show();
-			},
-			stage: (s, detail) => {
-				if (s !== prog.stage) prog.stageStarted = Date.now();
-				prog.stage = s;
-				prog.detail = detail;
-				show();
-			},
-		});
-		const before = configHash(o.p.agentDir);
-		Object.assign(prog, {
-			task: "",
-			taskNo: 0,
-			tasks: o.tasks.length,
-			steps: STAGES.filter((st) => st !== "verify" || o.verifyTasks.length > 0),
-			stage: "",
-			detail: "",
-			started: Date.now(),
-			stageStarted: Date.now(),
-			state: "running",
-		});
-		mountWidget();
-		ticker = setInterval(() => show(), 1000);
-		ticker.unref?.();
-		try {
-			await limiter.start();
+		return Effect.gen(function* () {
+			const limiter = yield* Limiter.make((prov) => o.config.concurrency[prov] ?? 1);
+			const job = new Job(o.jobId, {
+				paths: o.p,
+				config: o.config,
+				worker: o.worker,
+				improver: o.improver,
+				limiter,
+				routes: o.routes,
+				owned,
+				log: (line) => {
+					log.push(`  ${line}`);
+					show();
+				},
+				stage: (s, detail) => {
+					if (s !== prog.stage) prog.stageStarted = Date.now();
+					prog.stage = s;
+					prog.detail = detail;
+					show();
+				},
+			});
+			yield* Effect.addFinalizer((exit) =>
+				Effect.sync(() => {
+					if (ticker) clearInterval(ticker);
+					ticker = undefined;
+					rmrf(join(job.dir, "scratch"));
+					if (Exit.isSuccess(exit)) return;
+					if (Cause.hasInterruptsOnly(exit.cause)) say("/learn stopped. Nothing in your pi was changed.");
+					else say(`/learn failed: ${errorMessage(Cause.squash(exit.cause))}`, "error");
+					job.ledger({ stage: "job-error", error: Cause.pretty(exit.cause) });
+				}),
+			);
+			const before = configHash(o.p.agentDir);
+			Object.assign(prog, {
+				task: "",
+				taskNo: 0,
+				tasks: o.tasks.length,
+				steps: STAGES.filter((st) => st !== "verify" || o.verifyTasks.length > 0),
+				stage: "",
+				detail: "",
+				started: Date.now(),
+				stageStarted: Date.now(),
+				state: "running",
+			});
+			mountWidget();
+			ticker = setInterval(() => show(), 1000);
+			ticker.unref?.();
 			show();
-			await job.init();
+			yield* job.init();
 			const summaries: TaskSummary[] = [];
 			for (const [i, t] of o.tasks.entries()) {
 				Object.assign(prog, { task: t.id.replace(/-[0-9a-f]{8}$/i, ""), taskNo: i + 1 });
 				show();
-				try {
-					summaries.push(await job.trainTask(t));
-				} catch (e) {
-					if (o.abort.signal.aborted) throw e;
-					job.ledger({ stage: "task-error", task: t.id, error: String(e) });
-					summaries.push({ task: t.id, title: t.title, adoptedChanged: false, adopted: owned, notes: {}, library: false, provenance: {}, used: [], revised: [], retired: [], skipped: String((e as Error).message) });
+				const ex = yield* Effect.exit(job.trainTask(t));
+				if (Exit.isSuccess(ex)) summaries.push(ex.value);
+				else {
+					const error = Cause.squash(ex.cause);
+					job.ledger({ stage: "task-error", task: t.id, error: Cause.pretty(ex.cause) });
+					summaries.push({ task: t.id, title: t.title, adoptedChanged: false, adopted: owned, notes: {}, library: false, provenance: {}, used: [], revised: [], retired: [], skipped: errorMessage(error) });
 				}
 			}
-			const cons = await job.consolidate();
+			const cons = yield* job.consolidate();
 			const proposed = cons.tree;
 			let ver: VerifyResult | undefined;
 			if (o.verifyTasks.length && !treesEqual(proposed, owned)) {
-				ver = await verify(job, o.verifyTasks, o.runs, owned, proposed, o.frozen, (d, n) => {
+				ver = yield* verify(job, o.verifyTasks, o.runs, owned, proposed, o.frozen, (d, n) => {
 					prog.stage = "verify";
 					prog.detail = `held-out check, run ${d}/${n}`;
 					show();
@@ -328,7 +355,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			let abl: AblationResult | undefined;
 			if (o.verifyTasks.length && job.lib.entries().length) {
-				abl = await ablateLibrary(job, o.verifyTasks, o.runs, job.lib, o.frozen, (detail) => {
+				abl = yield* ablateLibrary(job, o.verifyTasks, o.runs, job.lib, o.frozen, (detail) => {
 					prog.stage = "verify";
 					prog.detail = detail;
 					show();
@@ -346,26 +373,22 @@ export default function (pi: ExtensionAPI) {
 			prog.state = "waiting";
 			prog.detail = "ready: read the report above and answer below";
 			show();
-			const yes = await ui?.ui.confirm(
-				"Apply these changes to your pi?",
-				// Two short lines: a long body pushes the Yes/No choices off-screen.
-				`${countChanges(owned, proposed)}. The diff and the evidence are in the report above.\nA backup is kept: "/learn undo" restores it.`,
+			const yes = yield* Effect.promise(async () =>
+				ui?.ui.confirm(
+					"Apply these changes to your pi?",
+					// Two short lines: a long body pushes the Yes/No choices off-screen.
+					`${countChanges(owned, proposed)}. The diff and the evidence are in the report above.\nA backup is kept: "/learn undo" restores it.`,
+				),
 			);
 			if (yes) {
 				install(o.p, proposed, o.jobId);
 				say("Applied. Run /reload (or start a new session) to load it. /learn undo reverts.");
 			} else say("Not applied. The proposal stays in the report.");
-		} catch (e) {
-			say(o.abort.signal.aborted ? "/learn stopped. Nothing in your pi was changed." : `/learn failed: ${(e as Error).message}`, o.abort.signal.aborted ? "info" : "error");
-			job.ledger({ stage: "job-error", error: String(e) });
-		} finally {
-			if (ticker) clearInterval(ticker);
-			ticker = undefined;
-			await limiter.stop();
-			rmrf(join(job.dir, "scratch"));
-		}
+		}).pipe(Effect.scoped);
 	}
 }
+
+const errorMessage = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /** Harnessing-level recursion, made visible: what the library contributed and how it changed. */
 function learningLines(job: Job, summaries: TaskSummary[]): string[] {

@@ -6,6 +6,8 @@ import type { AddressInfo } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { gzipSync } from "node:zlib";
+import { Effect, Fiber, type Scope } from "effect";
 import { applyOverlay, BEGIN, END, routeModels, stripOwned } from "../src/agentdir.ts";
 import { parseArgs } from "../src/args.ts";
 import { renderProgress } from "../src/widget.ts";
@@ -17,8 +19,10 @@ import type { Paths } from "../src/config.ts";
 import { leakHits, parseEvents } from "../src/events.ts";
 import { install, undo } from "../src/install.ts";
 import { piCommand } from "../src/pi.ts";
-import { runProc } from "../src/util.ts";
-import { Limiter, looksLocal } from "../src/proxy.ts";
+import { run } from "../src/proc.ts";
+import * as Limiter from "../src/proxy.ts";
+import { looksLocal } from "../src/proxy.ts";
+import { AppLayer, type AppServices } from "../src/runtime.ts";
 import { permTest, stratifiedPerm } from "../src/stats.ts";
 import { checkScripts, distinctiveNames, validate } from "../src/surface.ts";
 import { learnTask, loadFolderTasks, readSession, sessionPrompt } from "../src/tasks.ts";
@@ -27,6 +31,8 @@ import { absolutizeLocalPaths } from "../src/agentdir.ts";
 import { readTree, treeDiff } from "../src/tree.ts";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "pi-autotune-test-"));
+/** Run an effect with the app's services; resources it opens close when it ends. */
+const go = <A, E>(e: Effect.Effect<A, E, AppServices | Scope.Scope>) => Effect.runPromise(Effect.scoped(e).pipe(Effect.provide(AppLayer)));
 const V = { forbidden: new Set<string>(), existingSkills: new Set<string>(), alwaysOnMax: 4000 };
 const skill = (name: string, body = "Do the thing.") => `---\nname: ${name}\ndescription: when x\n---\n${body}\n`;
 
@@ -71,13 +77,13 @@ test("distinctive names keep identifiers, drop plain words", () => {
 });
 
 test("script check: shebang, interpreter and syntax", async () => {
-	const errs = await checkScripts({
+	const errs = await go(checkScripts({
 		"skills/s/SKILL.md": skill("s"),
 		"skills/s/scripts/a.py": "print(1)\n",
 		"skills/s/scripts/b.py": "#!/usr/bin/env python3\ndef (:\n",
 		"skills/s/scripts/c.sh": "#!/bin/sh\necho ok\n",
 		"skills/s/scripts/d.rb": "#!/usr/bin/env no-such-interpreter-xyz\nputs 1\n",
-	});
+	}));
 	assert.equal(errs.length, 3, errs.join("\n"));
 	assert.ok(errs[0].includes("a.py: needs a shebang"));
 	assert.ok(errs[1].includes("b.py: syntax check failed"));
@@ -187,24 +193,76 @@ test("limiter caps in-flight requests per provider and records queue time", asyn
 	});
 	await new Promise<void>((r) => up.listen(0, "127.0.0.1", r));
 	const upstream = `http://127.0.0.1:${(up.address() as AddressInfo).port}/v1`;
-	const lim = new Limiter((p) => (p === "local" ? 1 : 3));
-	await lim.start();
 	try {
-		const base = lim.baseUrlFor("run-1", "local", upstream);
-		const bodies = await Promise.all(
-			[1, 2, 3, 4].map(() => fetch(`${base}/chat/completions?x=1`, { method: "POST", headers: { authorization: "Bearer k" }, body: "{}" }).then((r) => r.json())),
+		await go(
+			Effect.gen(function* () {
+				const lim = yield* Limiter.make((p) => (p === "local" ? 1 : 3));
+				const base = lim.baseUrlFor("run-1", "local", upstream);
+				const bodies = yield* Effect.promise(() =>
+					Promise.all(
+						[1, 2, 3, 4].map(() => fetch(`${base}/chat/completions?x=1`, { method: "POST", headers: { authorization: "Bearer k" }, body: "{}" }).then((r) => r.json())),
+					),
+				);
+				assert.equal(peak, 1, "local provider: one request at a time");
+				assert.deepEqual(bodies[0], { path: "/v1/chat/completions?x=1", auth: "Bearer k" });
+				const st = lim.stats("run-1");
+				assert.equal(st.requests, 4);
+				assert.ok(st.queueMs >= 150, `queued ${st.queueMs}ms`);
+				peak = 0;
+				const b2 = lim.baseUrlFor("run-2", "cloud", upstream);
+				yield* Effect.promise(() => Promise.all([1, 2, 3, 4, 5, 6].map(() => fetch(`${b2}/x`, { method: "POST", body: "{}" }).then((r) => r.text()))));
+				assert.equal(peak, 3);
+			}),
 		);
-		assert.equal(peak, 1, "local provider: one request at a time");
-		assert.deepEqual(bodies[0], { path: "/v1/chat/completions?x=1", auth: "Bearer k" });
-		const st = lim.stats("run-1");
-		assert.equal(st.requests, 4);
-		assert.ok(st.queueMs >= 150, `queued ${st.queueMs}ms`);
-		peak = 0;
-		const b2 = lim.baseUrlFor("run-2", "cloud", upstream);
-		await Promise.all([1, 2, 3, 4, 5, 6].map(() => fetch(`${b2}/x`, { method: "POST", body: "{}" }).then((r) => r.text())));
-		assert.equal(peak, 3);
 	} finally {
-		await lim.stop();
+		up.close();
+	}
+});
+
+test("limiter holds the slot until the response body ends, passes bytes unchanged, and reports upstream errors", async () => {
+	let inflight = 0;
+	let peak = 0;
+	const gz = gzipSync(Buffer.from("streamed tokens ".repeat(40)));
+	const up = http.createServer((req, res) => {
+		inflight++;
+		peak = Math.max(peak, inflight);
+		req.resume();
+		// Headers at once, the rest of the body later, as a streaming model response does.
+		res.writeHead(200, { "content-type": "text/event-stream", "content-encoding": "gzip" });
+		res.write(gz.subarray(0, 10));
+		setTimeout(() => {
+			inflight--;
+			res.end(gz.subarray(10));
+		}, 80);
+	});
+	await new Promise<void>((r) => up.listen(0, "127.0.0.1", r));
+	const upstream = `http://127.0.0.1:${(up.address() as AddressInfo).port}/v1`;
+	const raw = (url: string) =>
+		new Promise<{ status?: number; encoding?: string; body: Buffer }>((ok, fail) => {
+			const req = http.request(url, { method: "POST" }, (res) => {
+				const chunks: Buffer[] = [];
+				res.on("data", (c) => chunks.push(c));
+				res.on("end", () => ok({ status: res.statusCode, encoding: res.headers["content-encoding"], body: Buffer.concat(chunks) }));
+			});
+			req.on("error", fail);
+			req.end("{}");
+		});
+	try {
+		await go(
+			Effect.gen(function* () {
+				const lim = yield* Limiter.make(() => 1);
+				const got = yield* Effect.promise(() => Promise.all([1, 2, 3].map(() => raw(`${lim.baseUrlFor("r", "local", upstream)}/chat`))));
+				assert.equal(peak, 1, "the slot is held while the body streams");
+				for (const g of got) {
+					assert.equal(g.encoding, "gzip");
+					assert.ok(g.body.equals(gz), "compressed bytes pass through unchanged");
+				}
+				const bad = yield* Effect.promise(() => raw(`${lim.baseUrlFor("r", "x", "http://127.0.0.1:1/v1")}/y`));
+				assert.equal(bad.status, 502);
+				assert.match(bad.body.toString(), /upstream error/);
+			}),
+		);
+	} finally {
 		up.close();
 	}
 });
@@ -218,17 +276,16 @@ test("looksLocal", () => {
 test("routeModels points every provider at the limiter, adds built-ins", async () => {
 	const d = tmp();
 	writeFileSync(join(d, "models.json"), JSON.stringify({ providers: { vllm: { baseUrl: "http://10.0.0.2:8000/v1", api: "openai-completions", models: [{ id: "q" }] } } }));
-	const lim = new Limiter(() => 1);
-	await lim.start();
-	try {
-		routeModels(d, "r1", lim, [{ provider: "openrouter", baseUrl: "https://openrouter.ai/api/v1" }]);
-		const cfg = JSON.parse(readFileSync(join(d, "models.json"), "utf8"));
-		assert.match(cfg.providers.vllm.baseUrl, /^http:\/\/127\.0\.0\.1:\d+\/r\/r1\/vllm\//);
-		assert.equal(cfg.providers.vllm.api, "openai-completions");
-		assert.match(cfg.providers.openrouter.baseUrl, /\/r\/r1\/openrouter\//);
-	} finally {
-		await lim.stop();
-	}
+	await go(
+		Effect.gen(function* () {
+			const lim = yield* Limiter.make(() => 1);
+			routeModels(d, "r1", lim, [{ provider: "openrouter", baseUrl: "https://openrouter.ai/api/v1" }]);
+		}),
+	);
+	const cfg = JSON.parse(readFileSync(join(d, "models.json"), "utf8"));
+	assert.match(cfg.providers.vllm.baseUrl, /^http:\/\/127\.0\.0\.1:\d+\/r\/r1\/vllm\//);
+	assert.equal(cfg.providers.vllm.api, "openai-completions");
+	assert.match(cfg.providers.openrouter.baseUrl, /\/r\/r1\/openrouter\//);
 });
 
 test("args", () => {
@@ -264,12 +321,12 @@ test("folder tasks: hidden markers, grader by JSON line or exit code", async () 
 	assert.ok(t1.hiddenMarkers.includes("hidden/expected.json") && t1.hiddenMarkers.includes("expected.json"));
 	assert.ok(!t1.hiddenMarkers.includes("check"), "a bare word is not a marker");
 	const ws = join(tmp(), "ws");
-	await t1.prepareWorkspace(ws);
+	await go(t1.prepareWorkspace(ws));
 	writeFileSync(join(ws, "app.py"), "def compute_total():\n    return 2\n");
-	assert.match(await t1.deliverable(ws), /-    return 1\n\+    return 2/);
-	assert.deepEqual((await t1.check!(ws))!.passed, 2);
-	assert.deepEqual(await t2.check!(ws).then((s) => [s!.passed, s!.total]), [0, 1]);
-	assert.deepEqual((await t1.names([])).sort(), ["app.py", "compute_total", "healthcheck.py"]);
+	assert.match(await go(t1.deliverable(ws)), /-    return 1\n\+    return 2/);
+	assert.deepEqual((await go(t1.check!(ws)))!.passed, 2);
+	assert.deepEqual(await go(t2.check!(ws)).then((s) => [s!.passed, s!.total]), [0, 1]);
+	assert.deepEqual(t1.names([]).sort(), ["app.py", "compute_total", "healthcheck.py"]);
 	const fp = t1.fingerprint();
 	writeFileSync(join(root, "t1", "hidden", "expected.json"), "{1}");
 	assert.notEqual(loadFolderTasks([join(root, "t1")])[0].fingerprint(), fp, "fingerprint covers hidden files");
@@ -309,18 +366,18 @@ test("captureStart (plain folder) and learnTask replay from it; heavy dirs skipp
 	writeFileSync(join(cwd, "main.py"), "print(1)\n");
 	mkdirSync(join(cwd, ".venv", "lib"), { recursive: true });
 	writeFileSync(join(cwd, ".venv", "lib", "big.py"), "x\n");
-	const snap = await captureStart(work, "sid-1", cwd);
+	const snap = await go(captureStart(work, "sid-1", cwd));
 	assert.equal(snap?.kind, "dir");
 	assert.ok(loadSnap(work, "sid-1"));
 	writeFileSync(join(cwd, "main.py"), "print(2)\n"); // the session changes things afterwards
 	const f = sessionFile(tmp(), cwd, snap!.started, [user("make it print two please, and add tests")]);
 	const t = learnTask(readSession(f), snap!, work);
 	const ws = join(tmp(), "ws");
-	const run = await t.prepareWorkspace(ws);
-	assert.equal(readFileSync(join(run, "main.py"), "utf8"), "print(1)\n", "replay starts from the captured state");
-	assert.ok(!existsSync(join(run, ".venv")));
-	writeFileSync(join(run, "main.py"), "print(3)\n");
-	assert.match(await t.deliverable(run), /-print\(1\)\n\+print\(3\)/);
+	const start = await go(t.prepareWorkspace(ws));
+	assert.equal(readFileSync(join(start, "main.py"), "utf8"), "print(1)\n", "replay starts from the captured state");
+	assert.ok(!existsSync(join(start, ".venv")));
+	writeFileSync(join(start, "main.py"), "print(3)\n");
+	assert.match(await go(t.deliverable(start)), /-print\(1\)\n\+print\(3\)/);
 	assert.ok(t.original?.includes("make it print two"));
 });
 
@@ -336,20 +393,20 @@ test("captureStart (git): commit + uncommitted change + untracked file", async (
 	writeFileSync(join(repo, "a.txt"), "v1-dirty\n");
 	writeFileSync(join(repo, "new.txt"), "untracked\n");
 	const work = tmp();
-	const snap = await captureStart(work, "sid-git", repo);
+	const snap = await go(captureStart(work, "sid-git", repo));
 	assert.equal(snap?.kind, "git");
 	writeFileSync(join(repo, "a.txt"), "later\n");
 	const f = sessionFile(tmp(), repo, snap!.started, [user("please refactor the parser to handle quotes")]);
 	const t = learnTask(readSession(f), snap!, work);
 	const ws = join(tmp(), "ws");
-	await t.prepareWorkspace(ws);
+	await go(t.prepareWorkspace(ws));
 	assert.equal(readFileSync(join(ws, "a.txt"), "utf8"), "v1-dirty\n");
 	assert.equal(readFileSync(join(ws, "new.txt"), "utf8"), "untracked\n");
 	assert.equal(execFileSync("git", ["-C", ws, "remote"]).toString().trim(), "", "no remote to push to");
 	writeFileSync(join(ws, "a.txt"), "v2\n");
-	assert.match(await t.deliverable(ws), /-v1\n\+v2/);
+	assert.match(await go(t.deliverable(ws)), /-v1\n\+v2/);
 	const src = join(tmp(), "src");
-	await t.sourceForEditors(src);
+	await go(t.sourceForEditors(src));
 	assert.ok(!existsSync(join(src, ".git")));
 });
 
@@ -362,11 +419,11 @@ test("reconstructStart: files born during the session are left out, the session'
 	writeFileSync(join(cwd, "old.py"), "a = 10\nb = 2\n"); // the session edited it
 	writeFileSync(join(cwd, "made.py"), "new\n"); // the session created it
 	const work = tmp();
-	const snap = await reconstructStart(work, "sid-r", cwd, started, [{ path: "old.py", edits: [{ oldText: "a = 1\n", newText: "a = 10\n" }] }], ["made.py"]);
+	const snap = await go(reconstructStart(work, "sid-r", cwd, started, [{ path: "old.py", edits: [{ oldText: "a = 1\n", newText: "a = 10\n" }] }], ["made.py"]));
 	const files = readTree(join(snapDir(work, "sid-r"), "files"));
 	assert.deepEqual(files, { "old.py": "a = 1\nb = 2\n" });
 	assert.equal(snap.reconstructed, true);
-	await assert.rejects(reconstructStart(tmp(), "sid-h", homedir(), started, [], []), /home directory/);
+	await assert.rejects(go(reconstructStart(tmp(), "sid-h", homedir(), started, [], [])), /home directory/);
 });
 
 test("absolutizeLocalPaths makes relative package paths absolute against the real config", () => {
@@ -425,10 +482,21 @@ test("progress widget: readable, fits the width, compact when narrow, no interna
 
 test("timeout kills the whole tree, even a child that escaped with setsid and holds the pipe", async () => {
 	const t0 = Date.now();
-	const r = await runProc("sh", ["-c", "setsid sleep 30 & sleep 30"], { timeoutMs: 500 });
+	// An unusual duration, so no unrelated `sleep` on the machine matches the check below.
+	const r = await go(run("sh", ["-c", "setsid sleep 4242 & sleep 4242"], { timeoutMs: 500 }));
 	assert.ok(r.timedOut);
 	assert.ok(Date.now() - t0 < 6000, `took ${Date.now() - t0}ms`);
-	const left = execFileSync("sh", ["-c", "pgrep -f '^sleep 30$' || true"]).toString().trim();
+	const left = execFileSync("sh", ["-c", "pgrep -f '^sleep 4242$' || true"]).toString().trim();
+	assert.equal(left, "", "no sleep left running");
+});
+
+test("interrupting a run (/learn stop) kills the whole tree at once", async () => {
+	const fiber = Effect.runFork(run("sh", ["-c", "setsid sleep 4243 & sleep 4243"]).pipe(Effect.provide(AppLayer)));
+	await new Promise((r) => setTimeout(r, 300));
+	const t0 = Date.now();
+	await Effect.runPromise(Fiber.interrupt(fiber));
+	assert.ok(Date.now() - t0 < 3000, `took ${Date.now() - t0}ms`);
+	const left = execFileSync("sh", ["-c", "pgrep -f '^sleep 4243$' || true"]).toString().trim();
 	assert.equal(left, "", "no sleep left running");
 });
 

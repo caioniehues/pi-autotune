@@ -2,8 +2,11 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { existsSync } from "node:fs";
+import { Effect } from "effect";
+import type { ChildProcessSpawner } from "effect/process/ChildProcessSpawner";
+import { run } from "./proc.ts";
 import { type Tree, writeTree } from "./tree.ts";
-import { escapeRe, rmrf, runProc } from "./util.ts";
+import { escapeRe, rmrf } from "./util.ts";
 
 /*
  * The editable surface: an overlay on the user's pi agent dir. Each part uses a mechanism
@@ -92,44 +95,46 @@ function onPath(bin: string): boolean {
  * Bundled scripts must run on this machine: a shebang whose interpreter is on PATH, and a
  * clean syntax check for the languages we can check without executing anything.
  */
-export async function checkScripts(tree: Tree): Promise<string[]> {
-	const errs: string[] = [];
+export const checkScripts = (tree: Tree): Effect.Effect<string[], never, ChildProcessSpawner> => {
 	const scripts = Object.keys(tree).filter((r) => /^skills\/[^/]+\/scripts\/[^/]+$/.test(r));
-	if (!scripts.length) return errs;
-	const dir = mkdtempSync(join(tmpdir(), "pi-autotune-scripts-"));
-	try {
-		writeTree(tree, dir);
-		for (const rel of scripts) {
-			const text = tree[rel];
-			const she = /^#!\s*(\S+)(?:\s+(\S+))?/.exec(text);
-			if (!she) {
-				errs.push(`${rel}: needs a shebang line (e.g. #!/usr/bin/env python3) so the agent can run it directly`);
-				continue;
-			}
-			const interp = she[1].endsWith("/env") ? she[2] : she[1];
-			if (!interp || !onPath(interp)) {
-				errs.push(`${rel}: interpreter \`${interp}\` is not installed on this machine; use python3 or sh`);
-				continue;
-			}
-			const base = interp.split("/").pop() ?? "";
-			const p = join(dir, rel);
-			const check: [string, string[]] | null = /^python/.test(base)
-				? [interp, ["-c", "import ast,sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])", p]]
-				: /^(sh|bash|dash|zsh)$/.test(base)
-					? [interp, ["-n", p]]
-					: /^node$/.test(base)
-						? [interp, ["--check", p]]
-						: null;
-			if (check) {
-				const r = await runProc(check[0], check[1], { timeoutMs: 20_000 });
-				if (r.code !== 0) errs.push(`${rel}: syntax check failed: ${(r.stderr || r.stdout).trim().slice(0, 400)}`);
-			}
-		}
-	} finally {
-		rmrf(dir);
-	}
-	return errs;
-}
+	if (!scripts.length) return Effect.succeed([]);
+	return Effect.acquireUseRelease(
+		Effect.sync(() => mkdtempSync(join(tmpdir(), "pi-autotune-scripts-"))),
+		(dir) =>
+			Effect.gen(function* () {
+				const errs: string[] = [];
+				writeTree(tree, dir);
+				for (const rel of scripts) {
+					const text = tree[rel];
+					const she = /^#!\s*(\S+)(?:\s+(\S+))?/.exec(text);
+					if (!she) {
+						errs.push(`${rel}: needs a shebang line (e.g. #!/usr/bin/env python3) so the agent can run it directly`);
+						continue;
+					}
+					const interp = she[1].endsWith("/env") ? she[2] : she[1];
+					if (!interp || !onPath(interp)) {
+						errs.push(`${rel}: interpreter \`${interp}\` is not installed on this machine; use python3 or sh`);
+						continue;
+					}
+					const base = interp.split("/").pop() ?? "";
+					const p = join(dir, rel);
+					const check: [string, string[]] | null = /^python/.test(base)
+						? [interp, ["-c", "import ast,sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])", p]]
+						: /^(sh|bash|dash|zsh)$/.test(base)
+							? [interp, ["-n", p]]
+							: /^node$/.test(base)
+								? [interp, ["--check", p]]
+								: null;
+					if (check) {
+						const r = yield* run(check[0], check[1], { timeoutMs: 20_000 });
+						if (r.code !== 0) errs.push(`${rel}: syntax check failed: ${(r.stderr || r.stdout).trim().slice(0, 400)}`);
+					}
+				}
+				return errs;
+			}),
+		(dir) => Effect.sync(() => rmrf(dir)),
+	);
+};
 
 /** Distinctive identifiers (file names, snake_case, camelCase); plain words stay usable. */
 export function distinctiveNames(names: Iterable<string>): Set<string> {

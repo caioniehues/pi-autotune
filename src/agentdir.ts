@@ -1,8 +1,11 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync, cpSync, unlinkSync } from "node:fs";
 import { join, relative, resolve as resolvePath, sep } from "node:path";
+import { Effect } from "effect";
+import type { ChildProcessSpawner } from "effect/process/ChildProcessSpawner";
+import { run } from "./proc.ts";
 import type { Limiter } from "./proxy.ts";
 import { type Tree, writeTree } from "./tree.ts";
-import { mkdirp, rmrf, runProc, sha256, writeJson } from "./util.ts";
+import { mkdirp, rmrf, sha256, writeJson } from "./util.ts";
 
 export const STATE_DIR_NAME = "pi-autotune";
 export const BEGIN = "<!-- pi-autotune:begin -->";
@@ -12,20 +15,21 @@ export const END = "<!-- pi-autotune:end -->";
 const SKIP = (name: string) =>
 	name === "sessions" || name === "auth.json" || name === STATE_DIR_NAME || /\.bak/.test(name) || name === ".DS_Store";
 
-async function cloneDir(src: string, dst: string, allowHardlinks: boolean): Promise<void> {
-	// Copy-on-write when the filesystem supports it (btrfs, xfs, APFS): near-free and safe.
-	const attempts: Array<[string, string[]]> =
-		process.platform === "darwin"
-			? [["cp", ["-ac", src, dst]], ["cp", ["-a", src, dst]]]
-			: [["cp", ["-a", "--reflink=always", src, dst]]];
-	if (allowHardlinks && process.platform !== "darwin") attempts.push(["cp", ["-al", src, dst]]);
-	for (const [cmd, args] of attempts) {
-		const r = await runProc(cmd, args, { timeoutMs: 600_000 });
-		if (r.code === 0) return;
-		rmrf(dst);
-	}
-	cpSync(src, dst, { recursive: true, verbatimSymlinks: true });
-}
+const cloneDir = (src: string, dst: string, allowHardlinks: boolean): Effect.Effect<void, never, ChildProcessSpawner> =>
+	Effect.gen(function* () {
+		// Copy-on-write when the filesystem supports it (btrfs, xfs, APFS): near-free and safe.
+		const attempts: Array<[string, string[]]> =
+			process.platform === "darwin"
+				? [["cp", ["-ac", src, dst]], ["cp", ["-a", src, dst]]]
+				: [["cp", ["-a", "--reflink=always", src, dst]]];
+		if (allowHardlinks && process.platform !== "darwin") attempts.push(["cp", ["-al", src, dst]]);
+		for (const [cmd, args] of attempts) {
+			const r = yield* run(cmd, args, { timeoutMs: 600_000 });
+			if (r.code === 0) return;
+			rmrf(dst);
+		}
+		cpSync(src, dst, { recursive: true, verbatimSymlinks: true });
+	});
 
 /** Remove the overlay this tool installed earlier, so candidates replace it instead of stacking. */
 export function stripOwned(dir: string, owned: Tree): void {
@@ -65,20 +69,21 @@ export function applyOverlay(dir: string, overlay: Tree): void {
 }
 
 /** One frozen copy of the user's real config per job, minus sessions, credentials and our own overlay. */
-export async function snapshot(realDir: string, dst: string, owned: Tree): Promise<void> {
-	if (existsSync(join(dst, ".complete"))) return;
-	rmrf(dst);
-	mkdirp(dst);
-	for (const name of readdirSync(realDir)) {
-		if (SKIP(name)) continue;
-		const src = join(realDir, name);
-		const lst = lstatSync(src);
-		if (lst.isSymbolicLink() || lst.isFile()) cpSync(src, join(dst, name), { verbatimSymlinks: true });
-		else await cloneDir(src, join(dst, name), false);
-	}
-	stripOwned(dst, owned);
-	writeFileSync(join(dst, ".complete"), new Date().toISOString());
-}
+export const snapshot = (realDir: string, dst: string, owned: Tree): Effect.Effect<void, never, ChildProcessSpawner> =>
+	Effect.gen(function* () {
+		if (existsSync(join(dst, ".complete"))) return;
+		rmrf(dst);
+		mkdirp(dst);
+		for (const name of readdirSync(realDir)) {
+			if (SKIP(name)) continue;
+			const src = join(realDir, name);
+			const lst = lstatSync(src);
+			if (lst.isSymbolicLink() || lst.isFile()) cpSync(src, join(dst, name), { verbatimSymlinks: true });
+			else yield* cloneDir(src, join(dst, name), false);
+		}
+		stripOwned(dst, owned);
+		writeFileSync(join(dst, ".complete"), new Date().toISOString());
+	});
 
 export interface Route {
 	provider: string;
@@ -104,32 +109,33 @@ export function routeModels(dir: string, runId: string, limiter: Limiter, extra:
 }
 
 /** The user's real pi + one overlay, for one worker run. */
-export async function makeProbeAgent(
+export const makeProbeAgent = (
 	snap: string,
 	dst: string,
 	realDir: string,
 	overlay: Tree,
 	route: (dir: string) => void,
-): Promise<void> {
-	rmrf(dst);
-	await cloneDir(snap, dst, true);
-	rmrf(join(dst, ".complete"));
-	// Top-level files (settings.json, models.json, APPEND_SYSTEM.md, ...) may be rewritten by
-	// pi or by us: break any hardlink to the snapshot so one run cannot affect the next.
-	for (const f of readdirSync(dst)) {
-		const p = join(dst, f);
-		const st = lstatSync(p);
-		if (st.isFile() && st.nlink > 1) {
-			const text = readFileSync(p);
-			unlinkSync(p);
-			writeFileSync(p, text);
+): Effect.Effect<void, never, ChildProcessSpawner> =>
+	Effect.gen(function* () {
+		rmrf(dst);
+		yield* cloneDir(snap, dst, true);
+		rmrf(join(dst, ".complete"));
+		// Top-level files (settings.json, models.json, APPEND_SYSTEM.md, ...) may be rewritten by
+		// pi or by us: break any hardlink to the snapshot so one run cannot affect the next.
+		for (const f of readdirSync(dst)) {
+			const p = join(dst, f);
+			const st = lstatSync(p);
+			if (st.isFile() && st.nlink > 1) {
+				const text = readFileSync(p);
+				unlinkSync(p);
+				writeFileSync(p, text);
+			}
 		}
-	}
-	if (existsSync(join(realDir, "auth.json"))) symlinkSync(join(realDir, "auth.json"), join(dst, "auth.json"));
-	absolutizeLocalPaths(dst, realDir);
-	applyOverlay(dst, overlay);
-	route(dst);
-}
+		if (existsSync(join(realDir, "auth.json"))) symlinkSync(join(realDir, "auth.json"), join(dst, "auth.json"));
+		absolutizeLocalPaths(dst, realDir);
+		applyOverlay(dst, overlay);
+		route(dst);
+	});
 
 /** Editors are the improver, not the subject: a minimal config with only the improver model. */
 export function makeEditorAgent(dst: string, realDir: string, model: string, route: (dir: string) => void): void {

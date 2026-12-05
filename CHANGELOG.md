@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+- `/learn stop` stops at once: it kills the job's running pi processes, including
+  children that escaped their process group. Quitting pi stops a running job the same way.
+- Built on Effect v4 (`effect`, `@effect/platform-node`): the first runtime dependencies.
+
 ## [0.1.0] - 2026-11-19
 
 First release.

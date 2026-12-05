@@ -1,7 +1,10 @@
 import { createWriteStream, readFileSync } from "node:fs";
 import { basename } from "node:path";
+import { Effect } from "effect";
+import type { ChildProcessSpawner } from "effect/process/ChildProcessSpawner";
 import { parseEvents, type RunStats } from "./events.ts";
-import { runProc, writeText } from "./util.ts";
+import { run } from "./proc.ts";
+import { writeText } from "./util.ts";
 
 /**
  * How to start pi again from inside pi. Upstream pi runs as `node .../cli.js`; compiled
@@ -25,7 +28,6 @@ export interface PiRun {
 	eventsPath: string;
 	timeoutSec: number;
 	flags?: string[];
-	signal?: AbortSignal;
 	command?: string[];
 }
 
@@ -35,40 +37,37 @@ export interface PiResult extends RunStats {
 	stderrTail: string;
 }
 
-export async function runPi(r: PiRun): Promise<PiResult> {
-	const env: NodeJS.ProcessEnv = {};
-	for (const [k, v] of Object.entries(process.env)) if (!k.startsWith("PI_")) env[k] = v;
-	env.PI_CODING_AGENT_DIR = r.agentDir;
-	env.PI_SKIP_VERSION_CHECK = "1";
-	env[CHILD_ENV] = "1"; // pi-autotune stays inert inside the pi processes it starts
-	const [cmd, ...pre] = piCommand(r.command);
-	const slash = r.model.indexOf("/");
-	const args = [
-		...pre,
-		"--mode",
-		"json",
-		"--no-session",
-		...(r.flags ?? []),
-		"--provider",
-		r.model.slice(0, slash),
-		"--model",
-		r.model.slice(slash + 1),
-		"--",
-		r.prompt,
-	];
-	const out = createWriteStream(r.eventsPath);
-	const t0 = Date.now();
-	const p = await runProc(cmd, args, {
-		cwd: r.cwd,
-		env,
-		timeoutMs: r.timeoutSec * 1000,
-		signal: r.signal,
-		stdoutFile: (c) => out.write(c),
-		maxCapture: 1,
+/** One pi process in JSON mode. Interrupting it kills the whole process tree. */
+export const runPi = (r: PiRun): Effect.Effect<PiResult, never, ChildProcessSpawner> =>
+	Effect.gen(function* () {
+		const env: NodeJS.ProcessEnv = {};
+		for (const [k, v] of Object.entries(process.env)) if (!k.startsWith("PI_")) env[k] = v;
+		env.PI_CODING_AGENT_DIR = r.agentDir;
+		env.PI_SKIP_VERSION_CHECK = "1";
+		env[CHILD_ENV] = "1"; // pi-autotune stays inert inside the pi processes it starts
+		const [cmd, ...pre] = piCommand(r.command);
+		const slash = r.model.indexOf("/");
+		const args = [
+			...pre,
+			"--mode",
+			"json",
+			"--no-session",
+			...(r.flags ?? []),
+			"--provider",
+			r.model.slice(0, slash),
+			"--model",
+			r.model.slice(slash + 1),
+			"--",
+			r.prompt,
+		];
+		const t0 = Date.now();
+		const p = yield* Effect.acquireUseRelease(
+			Effect.sync(() => createWriteStream(r.eventsPath)),
+			(out) => run(cmd, args, { cwd: r.cwd, env, timeoutMs: r.timeoutSec * 1000, onStdout: (c) => out.write(c), maxCapture: 1 }),
+			(out) => Effect.callback<void>((resume) => void out.end(() => resume(Effect.void))),
+		);
+		const secs = Math.round((Date.now() - t0) / 100) / 10;
+		writeText(r.eventsPath.replace(/\.jsonl$/, ".stderr"), p.stderr);
+		const stats = parseEvents(readFileSync(r.eventsPath, "utf8"));
+		return { ...stats, rc: p.timedOut ? "timeout" : p.code, secs, stderrTail: p.stderr.slice(-2000) };
 	});
-	await new Promise<void>((resolve) => out.end(resolve));
-	const secs = Math.round((Date.now() - t0) / 100) / 10;
-	writeText(r.eventsPath.replace(/\.jsonl$/, ".stderr"), p.stderr);
-	const stats = parseEvents(readFileSync(r.eventsPath, "utf8"));
-	return { ...stats, rc: p.timedOut ? "timeout" : p.code, secs, stderrTail: p.stderr.slice(-2000) };
-}

@@ -4,15 +4,18 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { Effect, Exit, Scope } from "effect";
 import { DEFAULTS, type Paths } from "../src/config.ts";
 import { Job } from "../src/engine.ts";
 import { containment, domainOf, Library, provenance, retiredReason } from "../src/library.ts";
-import { Limiter } from "../src/proxy.ts";
+import * as Limiter from "../src/proxy.ts";
+import { AppLayer, type AppServices } from "../src/runtime.ts";
 import { loadFolderTasks } from "../src/tasks.ts";
 import { ablateLibrary } from "../src/verify.ts";
 
 const FAKE = join(dirname(fileURLToPath(import.meta.url)), "fake-pi.mjs");
 const tmp = () => mkdtempSync(join(tmpdir(), "pi-autotune-eng-"));
+const go = <A, E>(e: Effect.Effect<A, E, AppServices>) => Effect.runPromise(e.pipe(Effect.provide(AppLayer)));
 
 function task(root: string, name: string, text: string): string {
 	const d = join(root, name);
@@ -28,8 +31,10 @@ async function newJob(id: string, state?: Paths) {
 	const agent = state?.agentDir ?? tmp();
 	writeFileSync(join(agent, "settings.json"), "{}");
 	const paths: Paths = state ?? { agentDir: agent, state: join(agent, "pi-autotune"), work: tmp() };
-	const limiter = new Limiter(() => 1);
-	await limiter.start();
+	// The limiter lives until the test closes this scope.
+	const scope = Scope.makeUnsafe();
+	const limiter = await go(Limiter.make(() => 1).pipe(Scope.provide(scope)));
+	const close = () => Effect.runPromise(Scope.close(scope, Exit.void));
 	const log: string[] = [];
 	const stages: string[] = [];
 	const job = new Job(id, {
@@ -42,10 +47,9 @@ async function newJob(id: string, state?: Paths) {
 		owned: {},
 		log: (l) => log.push(l),
 		stage: (s) => stages.push(s),
-		signal: new AbortController().signal,
 	});
-	await job.init();
-	return { job, limiter, paths, log, stages };
+	await go(job.init());
+	return { job, close, paths, log, stages };
 }
 
 test("library units: containment, provenance, domain, retirement", () => {
@@ -69,10 +73,10 @@ test("library units: containment, provenance, domain, retirement", () => {
 
 test("harnessing-level recursion end to end: discover, store, reuse, revise, retire, ablate", async () => {
 	const root = tmp();
-	const { job, limiter, paths, stages } = await newJob("job-a");
+	const { job, close, paths, stages } = await newJob("job-a");
 	try {
 		const [t1] = loadFolderTasks([task(root, "t1", "Write a script. DISCOVER\n")]);
-		const s1 = await job.trainTask(t1);
+		const s1 = await go(job.trainTask(t1));
 		assert.ok(s1.adoptedChanged && s1.library, "task 1 adopted a change and wrote an entry");
 		assert.deepEqual(s1.used, [], "nothing to reuse yet");
 		assert.deepEqual(job.lib.entries(), ["t1"]);
@@ -82,7 +86,7 @@ test("harnessing-level recursion end to end: discover, store, reuse, revise, ret
 
 		// Task 2 has no hint: only the library can bring the fix.
 		const [t2] = loadFolderTasks([task(root, "t2", "Write another script.\n")]);
-		const s2 = await job.trainTask(t2);
+		const s2 = await go(job.trainTask(t2));
 		assert.equal(s2.used.length, 1);
 		assert.deepEqual(s2.used[0], { entry: "t1", cited: true, containment: 1, kept: true });
 		assert.equal(s2.provenance.t1, 1, "the adopted harness came from the library entry");
@@ -100,7 +104,7 @@ test("harnessing-level recursion end to end: discover, store, reuse, revise, ret
 		// Held-out ablation: with the frozen library vs an empty one.
 		const [h] = loadFolderTasks([task(root, "held", "Write a third script.\n")]);
 		const before = JSON.stringify(job.lib.stats("t1"));
-		const abl = await ablateLibrary(job, [h], 2, job.lib, { held: h.fingerprint() }, () => {});
+		const abl = await go(ablateLibrary(job, [h], 2, job.lib, { held: h.fingerprint() }, () => {}));
 		assert.equal(abl.rows[0].withLib.meanPct, 100);
 		assert.equal(abl.rows[0].withoutLib.meanPct, 0);
 		assert.ok(abl.rows[0].usedEntries.includes("t1") || abl.rows[0].usedEntries.includes("t2"));
@@ -108,11 +112,11 @@ test("harnessing-level recursion end to end: discover, store, reuse, revise, ret
 		assert.ok(!job.lib.entries().includes("held"), "held-out tasks never enter the library");
 
 		// Consolidation reads the evolved library; the evidence gate accepts the cited entry.
-		const cons = await job.consolidate();
+		const cons = await go(job.consolidate());
 		assert.ok(cons.tree["skills/verify-run/SKILL.md"]);
 		assert.equal(cons.fellBack, false);
 	} finally {
-		await limiter.stop();
+		await close();
 	}
 
 	// Re-learning the same task: it never sees its own entry, and the entry keeps its history.
@@ -120,22 +124,22 @@ test("harnessing-level recursion end to end: discover, store, reuse, revise, ret
 	try {
 		const [t2again] = loadFolderTasks([join(root, "t2")]);
 		const usesBefore = again.job.lib.stats("t1").uses.length;
-		const r = await again.job.trainTask(t2again);
+		const r = await go(again.job.trainTask(t2again));
 		assert.ok(!r.used.some((u) => u.entry === "t2"), "own entry is never offered");
 		assert.equal(again.job.lib.stats("t1").uses.length, usesBefore + 1);
 		assert.ok(again.job.lib.stats("t2").revisions.some((x) => x.summary === "re-learned from the same task"));
 	} finally {
-		await again.limiter.stop();
+		await again.close();
 	}
 
 	// A later /learn (new job, same state) can retire an entry the evidence supersedes.
 	const second = await newJob("job-b", paths);
 	try {
 		const [t3] = loadFolderTasks([task(root, "t3", "Write a script again. RETIRE\n")]);
-		const s3 = await second.job.trainTask(t3);
+		const s3 = await go(second.job.trainTask(t3));
 		assert.ok(s3.retired.length >= 1);
 		for (const e of s3.retired) assert.ok(!second.job.lib.entries().includes(e));
 	} finally {
-		await second.limiter.stop();
+		await second.close();
 	}
 });
