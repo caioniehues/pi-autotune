@@ -2,7 +2,7 @@ import { appendFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, normalize, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Effect, Schema, Semaphore } from "effect";
+import { Effect, Semaphore } from "effect";
 import type { ChildProcessSpawner } from "effect/process/ChildProcessSpawner";
 import { configHash, makeProbeAgent, type Route, routeModels, snapshot } from "./agentdir.ts";
 import type { Config, Paths } from "./config.ts";
@@ -11,43 +11,16 @@ import * as Improver from "./improver.ts";
 import { Library, provenance, retiredReason } from "./library.ts";
 import { type PiResult, runPi } from "./pi.ts";
 import type { Limiter } from "./proxy.ts";
+import { type RunMeta, Runs } from "./runs.ts";
 import { checkScripts, skillNames, validate } from "./surface.ts";
-import type { Score, Task } from "./tasks.ts";
+import type { Task } from "./tasks.ts";
 import { type Tree, treeDiff, treesEqual, under } from "./tree.ts";
-import { mkdirp, readJson, readJsonAs, rmrf, writeJson, writeText } from "./util.ts";
+import { mkdirp, readJson, rmrf, writeJson } from "./util.ts";
 
 const PROMPTS = join(dirname(fileURLToPath(import.meta.url)), "..", "prompts");
 const prompt = (name: string) => readFileSync(join(PROMPTS, `${name}.md`), "utf8");
 
 const EMPTY_INDEX = "# Library index\n\n(empty)\n";
-
-/** What one run measured, stored as runs/<label>/meta.json. */
-export const RunMeta = Schema.Struct({
-	label: Schema.String,
-	task: Schema.String,
-	model: Schema.String,
-	rc: Schema.Union([Schema.Number, Schema.Literal("timeout"), Schema.Null]),
-	secs: Schema.Number,
-	queueSecs: Schema.Number,
-	requests: Schema.Number,
-	cost: Schema.Number,
-	toolCalls: Schema.Number,
-	toolErrors: Schema.Number,
-	tools: Schema.Record(Schema.String, Schema.Number),
-	firstInputTokens: Schema.NullOr(Schema.Number),
-	outputTokens: Schema.Number,
-	modelErrors: Schema.Array(Schema.String),
-	system: Schema.Struct({ sections: Schema.Array(Schema.String), addendum: Schema.String, skills: Schema.Array(Schema.String), chars: Schema.Number }),
-	skillReads: Schema.Number,
-	skillScriptRuns: Schema.Number,
-	touched: Schema.Array(Schema.String),
-	leaks: Schema.Array(Schema.String),
-	final: Schema.String,
-});
-export interface RunMeta extends Schema.Schema.Type<typeof RunMeta> {}
-
-/** A run's stored meta.json, or null when the run has not finished (or its file is unreadable). */
-export const readRunMeta = (path: string): RunMeta | null => readJsonAs(Schema.NullOr(RunMeta), path, null);
 
 /** An editor's changed overlay and the label of the run that probes it. */
 interface Candidate {
@@ -126,6 +99,7 @@ export class Job {
 		this.dir = join(d.paths.work, id);
 		this.snap = join(this.dir, "_snapshot");
 		this.lib = new Library(join(d.paths.state, "library"));
+		this.runs = new Runs(this.dir);
 		this.sessions = Improver.make({
 			jobDir: this.dir,
 			agentDir: d.paths.agentDir,
@@ -146,6 +120,7 @@ export class Job {
 
 	/** The persistent experience library R (shared by every /learn). */
 	readonly lib: Library;
+	readonly runs: Runs;
 
 	init(): Effect.Effect<void, never, ChildProcessSpawner> {
 		return Effect.gen({ self: this }, function* () {
@@ -186,9 +161,7 @@ export class Job {
 
 	/** Run a task with the user's real pi + overlay. Idempotent by label within a job. */
 	execute(task: Task, overlay: Tree, label: string): Effect.Effect<RunMeta, never, ChildProcessSpawner> {
-		const rd = join(this.dir, "tasks", task.id, "runs", label);
-		const metaPath = join(rd, "meta.json");
-		const done = readRunMeta(metaPath);
+		const done = this.runs.meta(task.id, label);
 		if (done) return Effect.succeed(done);
 		return Effect.gen({ self: this }, function* () {
 			const wd = join(this.dir, "scratch", task.id, label);
@@ -198,20 +171,17 @@ export class Job {
 			const runId = `${task.id}.${label}`;
 			yield* makeProbeAgent(this.snap, join(wd, "agent"), this.d.paths.agentDir, overlay, this.route(runId));
 			this.d.log(`[${task.id}] ${label}: running`);
-			mkdirp(rd);
+			mkdirp(this.runs.dir(task.id, label));
 			const r = yield* runPi({
 				agentDir: join(wd, "agent"),
 				cwd,
 				prompt: task.prompt,
 				model: this.d.worker,
-				eventsPath: join(rd, "events.jsonl"),
+				eventsPath: this.runs.eventsPath(task.id, label),
 				timeoutSec: this.d.config.workerTimeoutSec,
 				command: this.d.config.piCommand,
 			});
 			const q = this.d.limiter.stats(runId);
-			writeText(join(rd, "trajectory.md"), r.trajectory);
-			writeText(join(rd, "deliverable.diff"), yield* task.deliverable(wsRoot));
-			writeJson(join(rd, "harness.json"), overlay);
 			const sub = relative(wsRoot, cwd);
 			const touched = r.touchedPaths
 				.map((p) => (isAbsolute(p) ? (p.startsWith(wsRoot) ? relative(wsRoot, p) : null) : normalize(join(sub, p))))
@@ -238,31 +208,16 @@ export class Job {
 				leaks: leakHits(`${r.trajectory}\n${r.final}`, task.hiddenMarkers),
 				final: r.final,
 			};
-			// Retrospective grade (only for task folders with a check). Stored apart from
-			// everything that is ever copied into a model's context.
-			if (task.check) {
-				const g: Score | null = yield* task.check(wsRoot);
-				writeJson(join(this.dir, "grades", task.id, `${label}.json`), g);
-			}
-			writeJson(metaPath, meta);
+			const deliverable = yield* task.deliverable(wsRoot);
+			// Retrospective grade, only for task folders with a check.
+			const grade = task.check ? yield* task.check(wsRoot) : undefined;
+			this.runs.save(meta, { trajectory: r.trajectory, deliverable, harness: overlay }, grade);
 			this.workerCost += r.cost;
 			rmrf(wd);
 			this.ledger({ stage: "run", task: task.id, label, rc: r.rc, secs: r.secs, queueSecs: meta.queueSecs, cost: r.cost });
 			this.d.log(`[${task.id}] ${label}: rc=${r.rc} ${r.secs}s, ${r.toolCalls} tool calls${meta.queueSecs > 1 ? `, ${meta.queueSecs}s queued` : ""}`);
 			return meta;
 		}).pipe(this.slot(this.d.worker).withPermit);
-	}
-
-	grade(task: Task, label: string): Score | null {
-		return readJson<Score | null>(join(this.dir, "grades", task.id, `${label}.json`), null);
-	}
-
-	private view(task: Task, label: string) {
-		const rd = join(this.dir, "tasks", task.id, "runs", label);
-		return {
-			trajectory: readFileSync(join(rd, "trajectory.md"), "utf8"),
-			deliverable: readFileSync(join(rd, "deliverable.diff"), "utf8"),
-		};
 	}
 
 	// ------------------------------------------------------------ editors
@@ -319,7 +274,7 @@ export class Job {
 		const ctx: Tree = { "task.md": task.prompt };
 		if (task.original) ctx["rollouts/original-session.md"] = task.original;
 		for (const lab of refs) {
-			const v = this.view(task, lab);
+			const v = this.runs.view(task.id, lab);
 			ctx[`rollouts/${lab}.md`] = v.trajectory;
 			ctx[`deliverables/${lab}.diff`] = v.deliverable;
 		}
@@ -328,7 +283,7 @@ export class Job {
 
 	/** What a session sees of one candidate: its overlay, its diff, the editor's notes and its probe run. */
 	private candidateFiles(task: Task, c: Candidate): Tree {
-		const v = this.view(task, c.probe);
+		const v = this.runs.view(task.id, c.probe);
 		return {
 			...under("harness", c.r.tree),
 			"diff.patch": treeDiff(this.d.owned, c.r.tree) || "(no change)",
@@ -469,8 +424,8 @@ export class Job {
 		used: UsedEntry[],
 	): Effect.Effect<{ experience: string | null; revisions: Record<string, string> }, Improver.LeakDetected, ChildProcessSpawner> {
 		const H = this.d.owned;
-		const ref = this.view(task, "ref1");
-		const fin = this.view(task, finalLabel);
+		const ref = this.runs.view(task.id, "ref1");
+		const fin = this.runs.view(task.id, finalLabel);
 		const record: Tree = {
 			"task.md": task.prompt,
 			...(task.original ? { "reference/original-session.md": task.original } : {}),

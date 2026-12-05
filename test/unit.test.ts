@@ -14,7 +14,8 @@ import { renderProgress } from "../src/widget.ts";
 import { rankModels, renderPicker } from "../src/picker.ts";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { familiarModels, searchModels } from "../src/pick.ts";
-import { checkConsolidateNotes, readRunMeta } from "../src/engine.ts";
+import { checkConsolidateNotes } from "../src/engine.ts";
+import { readRunMeta, type RunMeta, Runs } from "../src/runs.ts";
 import { ConfigInvalid, DEFAULTS, loadConfig, type Paths } from "../src/config.ts";
 import { leakHits, parseEvents } from "../src/events.ts";
 import { install, undo } from "../src/install.ts";
@@ -551,4 +552,44 @@ test("searchable model picker: yours first, every word anywhere, exact and close
 	assert.equal(lines[3], "→ gw/acme/fast-model-1017");
 	for (const l of lines) assert.ok(visibleWidth(l) <= 80);
 	assert.match(renderPicker("Pick", { query: "zz", selected: 0 }, [], 6, new Set(), 80).join("\n"), /no model matches/);
+});
+
+test("run records: an arm leaves out unfinished runs and does not count ungraded ones as zero", () => {
+	const runs = new Runs(tmp());
+	const meta = (label: string, secs: number): RunMeta => ({
+		label,
+		task: "t",
+		model: "m",
+		rc: 0,
+		secs,
+		queueSecs: 1,
+		requests: 1,
+		cost: 0,
+		toolCalls: 1,
+		toolErrors: 0,
+		tools: {},
+		firstInputTokens: 100,
+		outputTokens: 1,
+		modelErrors: [],
+		system: { sections: [], addendum: "Check your work.", skills: [], chars: 0 },
+		skillReads: 0,
+		skillScriptRuns: 0,
+		touched: [],
+		leaks: [],
+		final: "",
+	});
+	const files = { trajectory: "t", deliverable: "d", harness: {} };
+	runs.save(meta("a_1", 11), files, { passed: 1, total: 1 });
+	runs.save(meta("a_2", 21), files, null);
+	runs.save(meta("a_3", 31), files, { passed: 1, total: 2 });
+	const [row, fractions] = runs.arm("t", "a", 4, { "APPEND_SYSTEM.md": "Check your work.\n" });
+	assert.deepEqual(fractions, [1, 0.5]);
+	assert.equal(row.n, 3, "run a_4 never finished");
+	assert.equal(row.graded, 2);
+	assert.equal(row.meanPct, 75);
+	assert.equal(row.perfect, 1);
+	assert.deepEqual(row.runs, ["1/1", "ungraded", "1/2"]);
+	assert.equal(row.medianSecs, 20, "queue time is not run time");
+	assert.equal(row.overlayLoaded, 3);
+	assert.deepEqual(runs.view("t", "a_1"), { trajectory: "t", deliverable: "d" });
 });
