@@ -1,8 +1,7 @@
-import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Effect, Schema } from "effect";
 import type { ChildProcessSpawner } from "effect/process/ChildProcessSpawner";
-import type { Job, LeakDetected, RunMeta } from "./engine.ts";
+import { type Job, type LeakDetected, readRunMeta, type RunMeta } from "./engine.ts";
 import type { Library } from "./library.ts";
 import { median, permTest, stratifiedPerm } from "./stats.ts";
 import { skillNames } from "./surface.ts";
@@ -126,8 +125,7 @@ export const verify = (
 	});
 
 function jobMeta(job: Job, t: Task, label: string): RunMeta | null {
-	const p = join(job.dir, "tasks", t.id, "runs", label, "meta.json");
-	return existsSync(p) ? (JSON.parse(readFileSync(p, "utf8")) as RunMeta) : null;
+	return readRunMeta(join(job.dir, "tasks", t.id, "runs", label, "meta.json"));
 }
 
 export function verifyTable(v: VerifyResult): string {

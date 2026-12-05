@@ -1,7 +1,8 @@
 import { cpSync, existsSync, readdirSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { readTree, type Tree, writeTree } from "./tree.ts";
-import { escapeRe, mkdirp, readJson, rmrf, writeJson, writeText } from "./util.ts";
+import { Schema } from "effect";
+import { escapeRe, mkdirp, readJsonAs, rmrf, writeJson, writeText } from "./util.ts";
 
 /*
  * The experience library R of the improvement harness (Harness², §2.3, Eq. 4):
@@ -47,6 +48,21 @@ export interface EntryStats {
 	retiredReason?: string;
 }
 
+const UseFile = Schema.Struct({ job: Schema.String, task: Schema.String, at: Schema.String, cited: Schema.Boolean, containment: Schema.Number, kept: Schema.Boolean });
+const RevisionFile = Schema.Struct({ job: Schema.String, task: Schema.String, at: Schema.String, summary: Schema.String });
+
+/** stats.json; every key optional, so entries from older versions still decode. */
+const StatsFile = Schema.Struct({
+	domain: Schema.optionalKey(Schema.String),
+	created: Schema.optionalKey(Schema.String),
+	job: Schema.optionalKey(Schema.String),
+	task: Schema.optionalKey(Schema.String),
+	uses: Schema.optionalKey(Schema.Array(UseFile)),
+	revisions: Schema.optionalKey(Schema.Array(RevisionFile)),
+	status: Schema.optionalKey(Schema.Literals(["active", "retired"])),
+	retiredReason: Schema.optionalKey(Schema.String),
+});
+
 const ARCHIVE = "_archive";
 
 export function domainOf(experience: string): string {
@@ -89,21 +105,20 @@ export class Library {
 	}
 
 	names(e: string): string[] {
-		return readJson<string[]>(join(this.dir, e, "names.json"), []);
+		return [...readJsonAs(Schema.Array(Schema.String), join(this.dir, e, "names.json"), [])];
 	}
 
-	/** Entries written before stats existed get defaults read from their EXPERIENCE.md. */
+	/** Missing or unreadable stats get defaults, with the domain read from EXPERIENCE.md. */
 	stats(e: string): EntryStats {
-		const p = join(this.dir, e, "stats.json");
-		const s = readJson<Partial<EntryStats>>(p, {});
+		const s = readJsonAs(StatsFile, join(this.dir, e, "stats.json"), {});
 		const exp = existsSync(join(this.dir, e, "EXPERIENCE.md")) ? this.experience(e) : "";
 		return {
 			domain: s.domain ?? domainOf(exp),
 			created: s.created ?? "",
 			job: s.job ?? "",
 			task: s.task ?? e,
-			uses: s.uses ?? [],
-			revisions: s.revisions ?? [],
+			uses: [...(s.uses ?? [])],
+			revisions: [...(s.revisions ?? [])],
 			status: s.status ?? "active",
 			retiredReason: s.retiredReason,
 		};

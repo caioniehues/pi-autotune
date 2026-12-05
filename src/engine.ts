@@ -13,7 +13,7 @@ import type { Limiter } from "./proxy.ts";
 import { checkScripts, skillNames, validate } from "./surface.ts";
 import type { Score, Task } from "./tasks.ts";
 import { readTree, type Tree, treeDiff, treesEqual, writeTree } from "./tree.ts";
-import { mkdirp, readJson, rmrf, writeJson, writeText } from "./util.ts";
+import { mkdirp, readJson, readJsonAs, rmrf, writeJson, writeText } from "./util.ts";
 
 const PROMPTS = join(dirname(fileURLToPath(import.meta.url)), "..", "prompts");
 const prompt = (name: string) => readFileSync(join(PROMPTS, `${name}.md`), "utf8");
@@ -27,28 +27,33 @@ export class LeakDetected extends Schema.TaggedError<LeakDetected>()("LeakDetect
 	}
 }
 
-export interface RunMeta {
-	label: string;
-	task: string;
-	model: string;
-	rc: PiResult["rc"];
-	secs: number;
-	queueSecs: number;
-	requests: number;
-	cost: number;
-	toolCalls: number;
-	toolErrors: number;
-	tools: Record<string, number>;
-	firstInputTokens: number | null;
-	outputTokens: number;
-	modelErrors: string[];
-	system: PiResult["system"];
-	skillReads: number;
-	skillScriptRuns: number;
-	touched: string[];
-	leaks: string[];
-	final: string;
-}
+/** What one run measured, stored as runs/<label>/meta.json. */
+export const RunMeta = Schema.Struct({
+	label: Schema.String,
+	task: Schema.String,
+	model: Schema.String,
+	rc: Schema.Union([Schema.Number, Schema.Literal("timeout"), Schema.Null]),
+	secs: Schema.Number,
+	queueSecs: Schema.Number,
+	requests: Schema.Number,
+	cost: Schema.Number,
+	toolCalls: Schema.Number,
+	toolErrors: Schema.Number,
+	tools: Schema.Record(Schema.String, Schema.Number),
+	firstInputTokens: Schema.NullOr(Schema.Number),
+	outputTokens: Schema.Number,
+	modelErrors: Schema.Array(Schema.String),
+	system: Schema.Struct({ sections: Schema.Array(Schema.String), addendum: Schema.String, skills: Schema.Array(Schema.String), chars: Schema.Number }),
+	skillReads: Schema.Number,
+	skillScriptRuns: Schema.Number,
+	touched: Schema.Array(Schema.String),
+	leaks: Schema.Array(Schema.String),
+	final: Schema.String,
+});
+export interface RunMeta extends Schema.Schema.Type<typeof RunMeta> {}
+
+/** A run's stored meta.json, or null when the run has not finished (or its file is unreadable). */
+export const readRunMeta = (path: string): RunMeta | null => readJsonAs(Schema.NullOr(RunMeta), path, null);
 
 export interface EditResult {
 	tree: Tree;
@@ -174,7 +179,8 @@ export class Job {
 	execute(task: Task, overlay: Tree, label: string): Effect.Effect<RunMeta, never, ChildProcessSpawner> {
 		const rd = join(this.dir, "tasks", task.id, "runs", label);
 		const metaPath = join(rd, "meta.json");
-		if (existsSync(metaPath)) return Effect.succeed(readJson<RunMeta>(metaPath, null as unknown as RunMeta));
+		const done = readRunMeta(metaPath);
+		if (done) return Effect.succeed(done);
 		return Effect.gen({ self: this }, function* () {
 			const wd = join(this.dir, "scratch", task.id, label);
 			rmrf(wd);

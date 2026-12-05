@@ -153,6 +153,11 @@ export default function (pi: ExtensionAPI) {
 				if (ok) ctx.ui.notify(`${undo(p)} Run /reload to load it.`, "info");
 				return;
 			}
+			try {
+				loadConfig(p); // a broken config.json is reported before anything starts
+			} catch (e) {
+				return void ctx.ui.notify(`${(e as Error).message}\nFix or delete it, then run /learn again.`, "error");
+			}
 			if (args.sub === "model") {
 				const config = loadConfig(p);
 				const sessionModel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "?";

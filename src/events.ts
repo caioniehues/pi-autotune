@@ -1,4 +1,5 @@
-import { escapeRe, trunc } from "./util.ts";
+import { Option, Schema } from "effect";
+import { decodeJsonLines, escapeRe, trunc } from "./util.ts";
 
 export interface RunStats {
 	trajectory: string;
@@ -19,7 +20,56 @@ export interface RunStats {
 
 const OBS_TRUNC = 10_000;
 
-type Block = { type: string; text?: string; thinking?: string; name?: string; arguments?: unknown };
+/** One content block of a pi message. Unknown block types decode too and are ignored. */
+export const Block = Schema.Struct({
+	type: Schema.String,
+	text: Schema.optionalKey(Schema.String),
+	thinking: Schema.optionalKey(Schema.String),
+	name: Schema.optionalKey(Schema.String),
+	arguments: Schema.optionalKey(Schema.Unknown),
+});
+export interface Block extends Schema.Schema.Type<typeof Block> {}
+
+const Usage = Schema.Struct({
+	input: Schema.optionalKey(Schema.Number),
+	cacheRead: Schema.optionalKey(Schema.Number),
+	output: Schema.optionalKey(Schema.Number),
+	cost: Schema.optionalKey(Schema.Struct({ total: Schema.optionalKey(Schema.Number) })),
+});
+
+/**
+ * A pi message as it appears in `--mode json` events and in session files. Content blocks
+ * and usage are decoded one by one (`blocks`, `usage`), so one odd block does not drop the
+ * whole message.
+ */
+export const Message = Schema.Struct({
+	role: Schema.optionalKey(Schema.String),
+	content: Schema.optionalKey(Schema.Union([Schema.String, Schema.Array(Schema.Unknown)])),
+	/** System prompt sections; a later system message sets removed sections to null. */
+	sections: Schema.optionalKey(Schema.Record(Schema.String, Schema.NullOr(Schema.String))),
+	usage: Schema.optionalKey(Schema.Unknown),
+	stopReason: Schema.optionalKey(Schema.String),
+	errorMessage: Schema.optionalKey(Schema.String),
+	isError: Schema.optionalKey(Schema.Boolean),
+	toolName: Schema.optionalKey(Schema.String),
+	provider: Schema.optionalKey(Schema.String),
+	model: Schema.optionalKey(Schema.String),
+});
+export interface Message extends Schema.Schema.Type<typeof Message> {}
+
+const decodeBlock = Schema.decodeUnknownOption(Block);
+const decodeUsage = Schema.decodeUnknownOption(Usage);
+
+/** The message's content as blocks: a plain string is one text block; invalid blocks are skipped. */
+export function blocks(m: Message): Block[] {
+	if (typeof m.content === "string") return [{ type: "text", text: m.content }];
+	return (m.content ?? []).flatMap((b) => Option.toArray(decodeBlock(b)));
+}
+
+export const usage = (m: Message) => Option.getOrElse(decodeUsage(m.usage), () => ({}) as Schema.Schema.Type<typeof Usage>);
+
+/** Only fully assembled messages: streaming deltas split words across chunks. */
+const MessageEnd = Schema.Struct({ type: Schema.Literal("message_end"), message: Message });
 
 /** pi `--mode json` JSONL -> [ACTION]/[OBSERVATION]/[ERROR] trajectory + measurements. */
 export function parseEvents(jsonl: string): RunStats {
@@ -40,27 +90,8 @@ export function parseEvents(jsonl: string): RunStats {
 		touchedPaths: [],
 	};
 	const touched = new Set<string>();
-	for (const raw of jsonl.split("\n")) {
-		if (!raw.trim()) continue;
-		let e: { type?: string; message?: Record<string, unknown> };
-		try {
-			e = JSON.parse(raw);
-		} catch {
-			continue;
-		}
-		// Only fully assembled messages: streaming deltas split words across chunks.
-		if (e.type !== "message_end" || !e.message) continue;
-		const m = e.message as {
-			role?: string;
-			content?: string | Block[];
-			sections?: Record<string, string>;
-			usage?: { input?: number; cacheRead?: number; output?: number; cost?: { total?: number } };
-			stopReason?: string;
-			errorMessage?: string;
-			isError?: boolean;
-			toolName?: string;
-		};
-		const content: Block[] = typeof m.content === "string" ? [{ type: "text", text: m.content }] : (m.content ?? []);
+	for (const { message: m } of decodeJsonLines(MessageEnd, jsonl)) {
+		const content = blocks(m);
 		if (m.role === "system") {
 			const sec = m.sections ?? {};
 			s.system = {
@@ -72,7 +103,7 @@ export function parseEvents(jsonl: string): RunStats {
 		} else if (m.role === "user") {
 			lines.push(`[TASK]\n${content.map((c) => c.text ?? "").join("")}`);
 		} else if (m.role === "assistant") {
-			const u = m.usage ?? {};
+			const u = usage(m);
 			s.cost += u.cost?.total ?? 0;
 			s.outputTokens += u.output ?? 0;
 			if (s.firstInputTokens === null) s.firstInputTokens = (u.input ?? 0) + (u.cacheRead ?? 0);

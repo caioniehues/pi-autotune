@@ -14,8 +14,8 @@ import { renderProgress } from "../src/widget.ts";
 import { rankModels, renderPicker } from "../src/picker.ts";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { familiarModels, searchModels } from "../src/pick.ts";
-import { checkConsolidateNotes } from "../src/engine.ts";
-import type { Paths } from "../src/config.ts";
+import { checkConsolidateNotes, readRunMeta } from "../src/engine.ts";
+import { ConfigInvalid, DEFAULTS, loadConfig, type Paths } from "../src/config.ts";
 import { leakHits, parseEvents } from "../src/events.ts";
 import { install, undo } from "../src/install.ts";
 import { piCommand } from "../src/pi.ts";
@@ -127,6 +127,45 @@ test("event parser: trajectory, usage, skills and leaks from message_end only", 
 	assert.equal(s.system.addendum, "RULES");
 	assert.deepEqual(s.touchedPaths.sort(), ["/x/skills/audit-data/SKILL.md", "src/a.py"]);
 	assert.ok(!s.trajectory.includes("check.py"), "streaming deltas are not part of the trajectory");
+});
+
+test("config.json: defaults for missing keys; an invalid file is an error that names it", () => {
+	const agent = tmp();
+	const p: Paths = { agentDir: agent, state: join(agent, "pi-autotune"), work: tmp() };
+	assert.deepEqual(loadConfig(p), DEFAULTS);
+	mkdirSync(p.state, { recursive: true });
+	writeFileSync(join(p.state, "config.json"), JSON.stringify({ improver: "a/b", concurrency: { vllm: 2 } }));
+	assert.deepEqual(loadConfig(p), { ...DEFAULTS, improver: "a/b", concurrency: { vllm: 2 } });
+	for (const bad of ["{not json", JSON.stringify({ concurrency: { vllm: 0 } }), JSON.stringify({ workerTimeoutSec: "soon" })]) {
+		writeFileSync(join(p.state, "config.json"), bad);
+		assert.throws(
+			() => loadConfig(p),
+			(e: unknown) => e instanceof ConfigInvalid && e.message.includes(join(p.state, "config.json")),
+			bad,
+		);
+	}
+});
+
+test("decoding skips what does not decode: bad JSONL lines, odd content blocks, bad edit items, unreadable run records", () => {
+	const ev = [
+		"not json",
+		JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ nope: 1 }, { type: "text", text: "kept" }], usage: { input: "many" } } }),
+	].join("\n");
+	const s = parseEvents(ev);
+	assert.equal(s.final, "kept", "the valid block of a message survives an invalid one");
+	assert.equal(s.firstInputTokens, 0, "unreadable usage counts as none");
+	const d = tmp();
+	const f = sessionFile(d, "/x/proj", "2026-01-01T00:00:00.000Z", [
+		user("first request"),
+		asst("vllm", "q", [{ type: "toolCall", name: "edit", arguments: { path: "a.py", edits: [{ oldText: "x" }, { oldText: "y", newText: "z" }] } }]),
+	]);
+	writeFileSync(f, `${readFileSync(f, "utf8")}\n{broken line`);
+	const r = readSession(f);
+	assert.deepEqual(r.prompts, ["first request"]);
+	assert.deepEqual(r.edits, [{ path: "a.py", edits: [{ oldText: "y", newText: "z" }] }]);
+	const m = join(d, "meta.json");
+	writeFileSync(m, JSON.stringify({ label: "ref1" }));
+	assert.equal(readRunMeta(m), null, "an incomplete run record counts as not run");
 });
 
 test("tree diff", () => {

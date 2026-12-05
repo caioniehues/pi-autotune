@@ -10,8 +10,8 @@ import { writeText } from "./util.ts";
  * How to start pi again from inside pi. Upstream pi runs as `node .../cli.js`; compiled
  * builds are a single executable. `override` is a configured command, e.g. ["pi"].
  */
-export function piCommand(override?: string[]): string[] {
-	if (override?.length) return override;
+export function piCommand(override?: readonly string[]): string[] {
+	if (override?.length) return [...override];
 	const exe = process.execPath;
 	const script = process.argv[1];
 	if (/^(node|bun|deno)(\.exe)?$/i.test(basename(exe)) && script && !script.startsWith("/$bunfs")) return [exe, script];
@@ -28,7 +28,7 @@ export interface PiRun {
 	eventsPath: string;
 	timeoutSec: number;
 	flags?: string[];
-	command?: string[];
+	command?: readonly string[];
 }
 
 export interface PiResult extends RunStats {

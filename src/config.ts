@@ -1,8 +1,10 @@
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { Schema } from "effect";
 import { STATE_DIR_NAME } from "./agentdir.ts";
 import type { Tree } from "./tree.ts";
-import { readJson, writeJson } from "./util.ts";
+import { parseJson, readJsonAs, writeJson } from "./util.ts";
 
 export interface Config {
 	/** The model being improved (provider/model). Default: the session's current model. */
@@ -18,7 +20,7 @@ export interface Config {
 	/** Runs per arm on each --verify task. */
 	verifyRuns: number;
 	/** Command used to start pi (default: the running pi). */
-	piCommand?: string[];
+	piCommand?: readonly string[];
 }
 
 export const DEFAULTS: Config = {
@@ -40,8 +42,39 @@ export function paths(agentDir: string): Paths {
 	return { agentDir, state: join(agentDir, STATE_DIR_NAME), work: join(cache, "pi-autotune") };
 }
 
+const Positive = Schema.Number.check(Schema.isGreaterThanOrEqualTo(1));
+
+/** config.json as the user may write it: every key optional. */
+const ConfigFile = Schema.Struct({
+	worker: Schema.optionalKey(Schema.String),
+	improver: Schema.optionalKey(Schema.String),
+	concurrency: Schema.optionalKey(Schema.Record(Schema.String, Positive)),
+	workerTimeoutSec: Schema.optionalKey(Positive),
+	editorTimeoutSec: Schema.optionalKey(Positive),
+	alwaysOnMax: Schema.optionalKey(Positive),
+	verifyRuns: Schema.optionalKey(Positive),
+	piCommand: Schema.optionalKey(Schema.NonEmptyArray(Schema.String)),
+});
+
+/** config.json exists but is not valid; nothing runs until the user fixes it. */
+export class ConfigInvalid extends Schema.TaggedError<ConfigInvalid>()("ConfigInvalid", { file: Schema.String, issue: Schema.String }) {
+	override get message() {
+		return `${this.file} is not valid: ${this.issue}`;
+	}
+}
+
+/** The config with defaults filled in. Throws ConfigInvalid for a config.json that does not decode. */
 export function loadConfig(p: Paths): Config {
-	return { ...DEFAULTS, ...readJson<Partial<Config>>(join(p.state, "config.json"), {}) };
+	const file = join(p.state, "config.json");
+	if (!existsSync(file)) return { ...DEFAULTS };
+	const text = readFileSync(file, "utf8");
+	const json = parseJson(text);
+	if (json === undefined) throw new ConfigInvalid({ file, issue: "not JSON" });
+	try {
+		return { ...DEFAULTS, ...Schema.decodeUnknownSync(ConfigFile)(json) };
+	} catch (e) {
+		throw new ConfigInvalid({ file, issue: (e as Error).message });
+	}
 }
 
 export function saveConfig(p: Paths, c: Config): void {
@@ -56,6 +89,14 @@ export interface Installed {
 	backup: string;
 }
 
+const InstalledFile = Schema.Struct({
+	overlay: Schema.Record(Schema.String, Schema.String),
+	installedAt: Schema.String,
+	job: Schema.String,
+	backup: Schema.String,
+});
+
+/** Null when nothing was applied, or when installed.json is unreadable. */
 export function loadInstalled(p: Paths): Installed | null {
-	return readJson<Installed | null>(join(p.state, "installed.json"), null);
+	return readJsonAs(Schema.NullOr(InstalledFile), join(p.state, "installed.json"), null);
 }
