@@ -4,7 +4,8 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { Effect, Schema } from "effect";
 import type { ChildProcessSpawner } from "effect/process/ChildProcessSpawner";
 import { run } from "./proc.ts";
-import { mkdirp, readJson, rmrf, writeJson } from "./util.ts";
+import type { SessionRecord } from "./tasks.ts";
+import { exists, type FsError, fsTry, mkdirpSync, readJsonAs, rmrfSync, writeJsonSync } from "./util.ts";
 
 /*
  * The starting state of a session's working directory, so /learn can replay the work from
@@ -25,28 +26,30 @@ export class SessionUnreplayable extends Schema.TaggedError<SessionUnreplayable>
 	}
 }
 
-export interface SnapMeta {
-	sessionId: string;
-	cwd: string;
-	started: string;
-	kind: "git" | "dir";
+/** A snapshot's meta.json. */
+const SnapMeta = Schema.Struct({
+	sessionId: Schema.String,
+	cwd: Schema.String,
+	started: Schema.String,
+	kind: Schema.Literals(["git", "dir"]),
 	/** git: repository root, commit, and the cwd relative to the root */
-	root?: string;
-	head?: string;
-	sub?: string;
+	root: Schema.optionalKey(Schema.String),
+	head: Schema.optionalKey(Schema.String),
+	sub: Schema.optionalKey(Schema.String),
 	/** dir: true when rebuilt after the fact rather than captured at the start */
-	reconstructed?: boolean;
-	notes: string[];
-}
+	reconstructed: Schema.optionalKey(Schema.Boolean),
+	notes: Schema.Array(Schema.String),
+});
+export interface SnapMeta extends Schema.Schema.Type<typeof SnapMeta> {}
 
 export function snapDir(work: string, sessionId: string): string {
 	return join(work, "snapshots", sessionId.replace(/[^A-Za-z0-9_.-]/g, "_"));
 }
 
-export function loadSnap(work: string, sessionId: string): SnapMeta | null {
+export const loadSnap = (work: string, sessionId: string): Effect.Effect<SnapMeta | null> => {
 	const d = snapDir(work, sessionId);
-	return existsSync(join(d, ".complete")) ? readJson<SnapMeta | null>(join(d, "meta.json"), null) : null;
-}
+	return Effect.flatMap(exists(join(d, ".complete")), (done) => (done ? readJsonAs(Schema.NullOr(SnapMeta), join(d, "meta.json"), null) : Effect.succeed(null)));
+};
 
 function unsuitable(cwd: string): string | null {
 	const c = resolve(cwd);
@@ -74,7 +77,7 @@ function walk(root: string, visit: (rel: string, abs: string) => boolean | void)
 class StopWalk extends Error {}
 
 function copyIn(abs: string, dst: string): void {
-	mkdirp(dirname(dst));
+	mkdirpSync(dirname(dst));
 	copyFileSync(abs, dst, constants.COPYFILE_FICLONE); // reflink when possible, copy otherwise
 }
 
@@ -88,54 +91,59 @@ const gitInfo = (cwd: string): Effect.Effect<{ root: string; head: string } | nu
 	});
 
 /** Capture the starting state of a new session's directory. */
-export const captureStart = (work: string, sessionId: string, cwd: string): Effect.Effect<SnapMeta | null, never, ChildProcessSpawner> =>
+export const captureStart = (work: string, sessionId: string, cwd: string): Effect.Effect<SnapMeta | null, FsError, ChildProcessSpawner> =>
 	Effect.gen(function* () {
-		if (loadSnap(work, sessionId)) return loadSnap(work, sessionId);
+		const done = yield* loadSnap(work, sessionId);
+		if (done) return done;
 		if (unsuitable(cwd)) return null;
 		const d = snapDir(work, sessionId);
-		rmrf(d);
-		mkdirp(d);
-		const meta: SnapMeta = { sessionId, cwd, started: new Date().toISOString(), kind: "dir", notes: [] };
+		yield* fsTry(() => {
+			rmrfSync(d);
+			mkdirpSync(d);
+		});
+		const notes: string[] = [];
 		const g = yield* gitInfo(cwd);
 		if (g) {
 			// Commit + uncommitted changes + untracked files: the exact working tree.
-			meta.kind = "git";
-			meta.root = g.root;
-			meta.head = g.head;
-			meta.sub = relative(g.root, cwd);
 			const diff = yield* run("git", ["-C", g.root, "diff", "--binary", "HEAD"], { timeoutMs: 60_000 });
-			writeFileSync(join(d, "uncommitted.patch"), diff.stdout);
 			const un = yield* run("git", ["-C", g.root, "ls-files", "--others", "--exclude-standard", "-z"], { timeoutMs: 60_000 });
-			let bytes = 0;
-			for (const rel of un.stdout.split("\0").filter(Boolean)) {
-				if (HEAVY.test(rel)) continue;
-				const abs = join(g.root, rel);
-				if (!existsSync(abs) || !statSync(abs).isFile()) continue;
-				bytes += statSync(abs).size;
-				if (bytes > MAX_BYTES) {
-					meta.notes.push("some untracked files were too large to capture");
-					break;
+			yield* fsTry(() => {
+				writeFileSync(join(d, "uncommitted.patch"), diff.stdout);
+				let bytes = 0;
+				for (const rel of un.stdout.split("\0").filter(Boolean)) {
+					if (HEAVY.test(rel)) continue;
+					const abs = join(g.root, rel);
+					if (!existsSync(abs) || !statSync(abs).isFile()) continue;
+					bytes += statSync(abs).size;
+					if (bytes > MAX_BYTES) {
+						notes.push("some untracked files were too large to capture");
+						break;
+					}
+					copyIn(abs, join(d, "untracked", rel));
 				}
-				copyIn(abs, join(d, "untracked", rel));
-			}
-		} else {
-			let bytes = 0;
-			let files = 0;
-			let complete = true;
-			walk(cwd, (rel, abs) => {
-				bytes += statSync(abs).size;
-				if (++files > MAX_FILES || bytes > MAX_BYTES) return (complete = false);
-				copyIn(abs, join(d, "files", rel));
 			});
-			if (!complete) {
-				rmrf(d);
-				return null; // too big to copy at every session start; /learn falls back to rebuilding
-			}
-			mkdirp(join(d, "files"));
+		} else {
+			const complete = yield* fsTry(() => {
+				let bytes = 0;
+				let files = 0;
+				let ok = true;
+				walk(cwd, (rel, abs) => {
+					bytes += statSync(abs).size;
+					if (++files > MAX_FILES || bytes > MAX_BYTES) return (ok = false);
+					copyIn(abs, join(d, "files", rel));
+				});
+				if (ok) mkdirpSync(join(d, "files"));
+				else rmrfSync(d);
+				return ok;
+			});
+			if (!complete) return null; // too big to copy at every session start; /learn falls back to rebuilding
 		}
-		writeJson(join(d, "meta.json"), meta);
-		writeFileSync(join(d, ".complete"), meta.started);
-		prune(work);
+		const meta: SnapMeta = { sessionId, cwd, started: new Date().toISOString(), kind: g ? "git" : "dir", ...(g ? { root: g.root, head: g.head, sub: relative(g.root, cwd) } : {}), notes };
+		yield* fsTry(() => {
+			writeJsonSync(join(d, "meta.json"), meta);
+			writeFileSync(join(d, ".complete"), meta.started);
+			prune(work);
+		});
 		return meta;
 	});
 
@@ -145,7 +153,7 @@ function prune(work: string, keep = 40): void {
 	const dirs = readdirSync(root)
 		.map((n) => ({ n, t: statSync(join(root, n)).mtimeMs }))
 		.sort((a, b) => b.t - a.t);
-	for (const { n } of dirs.slice(keep)) rmrf(join(root, n));
+	for (const { n } of dirs.slice(keep)) rmrfSync(join(root, n));
 }
 
 export interface EditCall {
@@ -159,74 +167,81 @@ export interface EditCall {
  * - otherwise: the files that already existed when it started (creation time), with the
  *   session's own `edit` tool changes reversed. What can't be undone is listed in notes.
  */
-export const reconstructStart = (
-	work: string,
-	sessionId: string,
-	cwd: string,
-	started: string,
-	edits: EditCall[],
-	writes: string[],
-): Effect.Effect<SnapMeta, SessionUnreplayable, ChildProcessSpawner> =>
+export const reconstructStart = (work: string, rec: Pick<SessionRecord, "id" | "cwd" | "started" | "edits" | "writes">): Effect.Effect<SnapMeta, SessionUnreplayable | FsError, ChildProcessSpawner> =>
 	Effect.gen(function* () {
+		const { cwd, started } = rec;
 		const why = unsuitable(cwd);
 		if (why) return yield* new SessionUnreplayable({ reason: why });
-		if (!existsSync(cwd)) return yield* new SessionUnreplayable({ reason: `the session's folder ${cwd} no longer exists` });
-		const d = snapDir(work, sessionId);
-		rmrf(d);
-		mkdirp(d);
+		if (!(yield* exists(cwd))) return yield* new SessionUnreplayable({ reason: `the session's folder ${cwd} no longer exists` });
+		const d = snapDir(work, rec.id);
+		yield* fsTry(() => {
+			rmrfSync(d);
+			mkdirpSync(d);
+		});
 		const t0 = Date.parse(started);
-		const meta: SnapMeta = { sessionId, cwd, started, kind: "dir", reconstructed: true, notes: [] };
+		const base = { sessionId: rec.id, cwd, started, reconstructed: true };
 		const g = yield* gitInfo(cwd);
 		if (g) {
 			const c = yield* run("git", ["-C", g.root, "rev-list", "-1", `--before=${started}`, "HEAD"], { timeoutMs: 20_000 });
 			if (c.code === 0 && c.stdout.trim()) {
-				meta.kind = "git";
-				meta.root = g.root;
-				meta.head = c.stdout.trim();
-				meta.sub = relative(g.root, cwd);
-				meta.notes.push("rebuilt from the last commit before the session; uncommitted changes at that time are not included");
-				writeFileSync(join(d, "uncommitted.patch"), "");
-				writeJson(join(d, "meta.json"), meta);
-				writeFileSync(join(d, ".complete"), started);
+				const meta: SnapMeta = {
+					...base,
+					kind: "git",
+					root: g.root,
+					head: c.stdout.trim(),
+					sub: relative(g.root, cwd),
+					notes: ["rebuilt from the last commit before the session; uncommitted changes at that time are not included"],
+				};
+				yield* fsTry(() => {
+					writeFileSync(join(d, "uncommitted.patch"), "");
+					writeJsonSync(join(d, "meta.json"), meta);
+					writeFileSync(join(d, ".complete"), started);
+				});
 				return meta;
 			}
 		}
 		const abs = (p: string) => resolve(cwd, p);
 		const editsByFile = new Map<string, EditCall[]>();
-		for (const e of edits) editsByFile.set(abs(e.path), [...(editsByFile.get(abs(e.path)) ?? []), e]);
-		const written = new Set(writes.map(abs));
-		let bytes = 0;
-		walk(cwd, (rel, a) => {
-			const st = statSync(a);
-			const born = st.birthtimeMs > 0 ? st.birthtimeMs : st.mtimeMs;
-			if (born >= t0) return; // created during the session
-			bytes += st.size;
-			if (bytes > MAX_BYTES) {
-				meta.notes.push("folder too large; later files were skipped");
-				return false;
-			}
-			const dst = join(d, "files", rel);
-			const mine = editsByFile.get(a);
-			if (mine) {
-				let text = readFileSync(a, "utf8");
-				let ok = true;
-				for (const call of [...mine].reverse())
-					for (const ed of [...call.edits].reverse()) {
-						const i = text.indexOf(ed.newText);
-						if (i < 0) ok = false;
-						else text = text.slice(0, i) + ed.oldText + text.slice(i + ed.newText.length);
-					}
-				mkdirp(dirname(dst));
-				writeFileSync(dst, text);
-				if (!ok) meta.notes.push(`${rel}: some of the session's edits could not be reversed`);
-			} else {
-				copyIn(a, dst);
-				if (written.has(a)) meta.notes.push(`${rel}: overwritten during the session; its earlier content is unknown`);
-				else if (st.mtimeMs >= t0) meta.notes.push(`${rel}: changed during the session by a command; its earlier content is unknown`);
-			}
-	});
-	mkdirp(join(d, "files"));
-	writeJson(join(d, "meta.json"), meta);
-	writeFileSync(join(d, ".complete"), started);
-	return meta;
+		for (const e of rec.edits) editsByFile.set(abs(e.path), [...(editsByFile.get(abs(e.path)) ?? []), e]);
+		const written = new Set(rec.writes.map(abs));
+		const notes: string[] = [];
+		yield* fsTry(() => {
+			let bytes = 0;
+			walk(cwd, (rel, a) => {
+				const st = statSync(a);
+				const born = st.birthtimeMs > 0 ? st.birthtimeMs : st.mtimeMs;
+				if (born >= t0) return; // created during the session
+				bytes += st.size;
+				if (bytes > MAX_BYTES) {
+					notes.push("folder too large; later files were skipped");
+					return false;
+				}
+				const dst = join(d, "files", rel);
+				const mine = editsByFile.get(a);
+				if (mine) {
+					let text = readFileSync(a, "utf8");
+					let ok = true;
+					for (const call of [...mine].reverse())
+						for (const ed of [...call.edits].reverse()) {
+							const i = text.indexOf(ed.newText);
+							if (i < 0) ok = false;
+							else text = text.slice(0, i) + ed.oldText + text.slice(i + ed.newText.length);
+						}
+					mkdirpSync(dirname(dst));
+					writeFileSync(dst, text);
+					if (!ok) notes.push(`${rel}: some of the session's edits could not be reversed`);
+				} else {
+					copyIn(a, dst);
+					if (written.has(a)) notes.push(`${rel}: overwritten during the session; its earlier content is unknown`);
+					else if (st.mtimeMs >= t0) notes.push(`${rel}: changed during the session by a command; its earlier content is unknown`);
+				}
+			});
+		});
+		const meta: SnapMeta = { ...base, kind: "dir", notes };
+		yield* fsTry(() => {
+			mkdirpSync(join(d, "files"));
+			writeJsonSync(join(d, "meta.json"), meta);
+			writeFileSync(join(d, ".complete"), started);
+		});
+		return meta;
 	});

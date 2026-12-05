@@ -2,12 +2,12 @@ import { join } from "node:path";
 import { Cause, Effect, Exit } from "effect";
 import { configHash, type Route } from "./agentdir.ts";
 import { type Config, loadInstalled, type Paths } from "./config.ts";
-import { Job, type Stage, type TaskSummary } from "./engine.ts";
+import { Job, maxTaskRuns, type Stage, type TaskSummary } from "./engine.ts";
 import { Library } from "./library.ts";
 import * as Limiter from "./proxy.ts";
 import type { Task } from "./tasks.ts";
 import { type Tree, treeDiff, treesEqual } from "./tree.ts";
-import { rmrf, writeText } from "./util.ts";
+import { type FsError, rmrf, writeText } from "./util.ts";
 import { type AblationResult, ablateLibrary, ablationTable, type VerifyResult, verify, verifyTable } from "./verify.ts";
 
 /*
@@ -49,40 +49,27 @@ export interface JobResult {
 }
 
 /**
- * The most worker runs a job can make. Learning: per task 1 replay + up to 2 candidates + 1
- * check. Verifying: current vs proposed (2 × runs per task), plus, once the library has
- * entries, the library test (two improvement passes of up to 6 runs, sharing one replay,
- * then 2 × runs).
+ * The most worker runs a job can make. Learning: `maxTaskRuns(true)` per task. Verifying, per
+ * held-out task: current vs proposed (2 × runs), and the library test, which runs whenever the
+ * library has entries by then (a training task can add the first one): two improvement passes
+ * that share one reference run, then 2 × runs.
  */
-export function maxWorkerRuns(p: Paths, tasks: number, verifyTasks: number, runs: number): { learn: number; total: number } {
-	const libEntries = new Library(join(p.state, "library")).entries().length;
-	const learn = tasks * 4;
-	return { learn, total: learn + verifyTasks * (runs * 2 + (libEntries ? 7 + runs * 2 : 0)) };
+export function maxWorkerRuns(tasks: number, verifyTasks: number, runs: number): { learn: number; total: number } {
+	const learn = tasks * maxTaskRuns(true).total;
+	const libraryTest = 2 * maxTaskRuns(false).total - 1 + runs * 2;
+	return { learn, total: learn + verifyTasks * (runs * 2 + libraryTest) };
 }
 
 /** Run one job. Interrupting it kills its runs; its scratch folders are removed either way. */
 export const runJob = (o: JobSpec, hooks: JobHooks) =>
 	Effect.gen(function* () {
-		const owned: Tree = loadInstalled(o.paths)?.overlay ?? {};
+		const owned: Tree = (yield* loadInstalled(o.paths))?.overlay ?? {};
 		const limiter = yield* Limiter.make((prov) => o.config.concurrency[prov] ?? 1);
-		const job = new Job(o.jobId, {
-			paths: o.paths,
-			config: o.config,
-			worker: o.worker,
-			improver: o.improver,
-			limiter,
-			routes: o.routes,
-			owned,
-			log: hooks.log,
-			stage: hooks.stage,
-		});
+		const job = new Job(o.jobId, { ...o, limiter, owned, log: hooks.log, stage: hooks.stage });
 		yield* Effect.addFinalizer((exit) =>
-			Effect.sync(() => {
-				rmrf(join(job.dir, "scratch"));
-				if (Exit.isFailure(exit)) job.ledger({ stage: "job-error", error: Cause.pretty(exit.cause) });
-			}),
+			Effect.orDie(Effect.andThen(rmrf(join(job.dir, "scratch")), Exit.isFailure(exit) ? job.ledger({ stage: "job-error", error: Cause.pretty(exit.cause) }) : Effect.void)),
 		);
-		const before = configHash(o.paths.agentDir);
+		const before = yield* configHash(o.paths.agentDir);
 		yield* job.init();
 		const summaries: TaskSummary[] = [];
 		for (const [i, t] of o.tasks.entries()) {
@@ -90,7 +77,7 @@ export const runJob = (o: JobSpec, hooks: JobHooks) =>
 			const ex = yield* Effect.exit(job.trainTask(t));
 			if (Exit.isSuccess(ex)) summaries.push(ex.value);
 			else {
-				job.ledger({ stage: "task-error", task: t.id, error: Cause.pretty(ex.cause) });
+				yield* job.ledger({ stage: "task-error", task: t.id, error: Cause.pretty(ex.cause) });
 				summaries.push({ task: t.id, title: t.title, adoptedChanged: false, adopted: owned, notes: {}, library: false, provenance: {}, used: [], revised: [], retired: [], skipped: errorMessage(Cause.squash(ex.cause)) });
 			}
 		}
@@ -101,19 +88,44 @@ export const runJob = (o: JobSpec, hooks: JobHooks) =>
 			ver = yield* verify(job, o.verifyTasks, o.runs, owned, proposed, o.frozen, (d, n) => hooks.stage("verify", `held-out check, run ${d}/${n}`));
 		}
 		let abl: AblationResult | undefined;
-		if (o.verifyTasks.length && job.lib.entries().length) {
+		if (o.verifyTasks.length && (yield* job.lib.entries()).length) {
 			abl = yield* ablateLibrary(job, o.verifyTasks, o.runs, job.lib, o.frozen, (detail) => hooks.stage("verify", detail));
 		}
-		const report = buildReport(o, job, summaries, owned, proposed, cons.notes, ver, abl, job.configChanges(before));
+		const report = buildReport({
+			spec: o,
+			job,
+			summaries,
+			owned,
+			proposed,
+			notes: cons.notes,
+			ver,
+			abl,
+			library: yield* libraryNow(job.lib),
+			changed: yield* job.configChanges(before),
+		});
 		const reportPath = join(o.paths.state, "reports", `${o.jobId}.md`);
-		writeText(reportPath, report);
+		yield* writeText(reportPath, report);
 		return { report, reportPath, owned, proposed } satisfies JobResult;
 	}).pipe(Effect.scoped);
 
 export const errorMessage = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+/** The library after the job: its active entries, and how many a later task reused. */
+interface LibraryNow {
+	entries: number;
+	reusedEver: number;
+}
+
+const libraryNow = (lib: Library): Effect.Effect<LibraryNow, FsError> =>
+	Effect.gen(function* () {
+		const entries = yield* lib.entries();
+		let reusedEver = 0;
+		for (const e of entries) if ((yield* lib.stats(e)).uses.length) reusedEver++;
+		return { entries: entries.length, reusedEver };
+	});
+
 /** Harnessing-level recursion, made visible: what the library contributed and how it changed. */
-function learningLines(job: Job, summaries: TaskSummary[]): string[] {
+function learningLines(summaries: TaskSummary[], lib: LibraryNow): string[] {
 	const lines: string[] = [];
 	for (const s of summaries) {
 		if (s.skipped) continue;
@@ -127,47 +139,50 @@ function learningLines(job: Job, summaries: TaskSummary[]): string[] {
 		if (s.retired.length) lines.push(`  Retired (contradicted or superseded): ${s.retired.map((e) => `\`${e}\``).join(", ")}.`);
 		lines.push(`  ${s.library ? "Added its own entry to the library." : "Added no entry (no lesson the runs support)."}`);
 	}
-	const entries = job.lib.entries();
-	const reusedEver = entries.filter((e) => job.lib.stats(e).uses.length).length;
-	lines.push("", `Library now: ${entries.length} active entr${entries.length === 1 ? "y" : "ies"}, ${reusedEver} of them reused by a later task at least once.`);
+	lines.push("", `Library now: ${lib.entries} active entr${lib.entries === 1 ? "y" : "ies"}, ${lib.reusedEver} of them reused by a later task at least once.`);
 	return lines;
+}
+
+/** The files that differ between two trees, by path, with what happened to each. */
+function changes(a: Tree, b: Tree): Array<{ rel: string; kind: "add" | "change" | "remove" }> {
+	return [...new Set([...Object.keys(a), ...Object.keys(b)])]
+		.sort()
+		.filter((rel) => a[rel] !== b[rel])
+		.map((rel) => ({ rel, kind: a[rel] === undefined ? "add" : b[rel] === undefined ? "remove" : "change" }));
 }
 
 /** "3 files: 1 changed, 2 added". */
 export function countChanges(a: Tree, b: Tree): string {
-	let add = 0;
-	let change = 0;
-	let remove = 0;
-	for (const rel of new Set([...Object.keys(a), ...Object.keys(b)])) {
-		if (a[rel] === b[rel]) continue;
-		if (a[rel] === undefined) add++;
-		else if (b[rel] === undefined) remove++;
-		else change++;
-	}
-	const parts = [change && `${change} changed`, add && `${add} added`, remove && `${remove} removed`].filter(Boolean);
-	return `${add + change + remove} file${add + change + remove === 1 ? "" : "s"}: ${parts.join(", ")}`;
+	const all = changes(a, b);
+	const n = (kind: string) => all.filter((c) => c.kind === kind).length;
+	const parts = [n("change") && `${n("change")} changed`, n("add") && `${n("add")} added`, n("remove") && `${n("remove")} removed`].filter(Boolean);
+	return `${all.length} file${all.length === 1 ? "" : "s"}: ${parts.join(", ")}`;
 }
 
 function summarize(a: Tree, b: Tree): string {
-	const lines: string[] = [];
-	for (const rel of [...new Set([...Object.keys(a), ...Object.keys(b)])].sort()) {
-		if (a[rel] === b[rel]) continue;
-		lines.push(`${a[rel] === undefined ? "+ add   " : b[rel] === undefined ? "- remove" : "~ change"} ${rel}`);
-	}
-	return lines.join("\n");
+	const label = { add: "+ add   ", remove: "- remove", change: "~ change" };
+	return changes(a, b)
+		.map((c) => `${label[c.kind]} ${c.rel}`)
+		.join("\n");
 }
 
-function buildReport(
-	o: JobSpec,
-	job: Job,
-	summaries: TaskSummary[],
-	owned: Tree,
-	proposed: Tree,
-	notes: string,
-	ver: VerifyResult | undefined,
-	abl: AblationResult | undefined,
-	changed: string[],
-): string {
+/** Everything the report shows. */
+interface ReportInput {
+	spec: JobSpec;
+	job: Job;
+	summaries: TaskSummary[];
+	owned: Tree;
+	proposed: Tree;
+	/** The consolidator's notes. */
+	notes: string;
+	ver: VerifyResult | undefined;
+	abl: AblationResult | undefined;
+	library: LibraryNow;
+	/** Files in the real config that changed during the job. */
+	changed: string[];
+}
+
+function buildReport({ spec: o, job, summaries, owned, proposed, notes, ver, abl, library, changed }: ReportInput): string {
 	const out = [
 		`# /learn report (${o.jobId})`,
 		"",
@@ -182,7 +197,7 @@ function buildReport(
 		"",
 		"## How the improvement process learned",
 		"",
-		...learningLines(job, summaries),
+		...learningLines(summaries, library),
 		"",
 		"## Proposed change to your pi",
 		"",
@@ -216,7 +231,7 @@ function buildReport(
 	out.push(
 		"## Cost and safety",
 		"",
-		`- Improver cost: $${job.editorCost.toFixed(4)}; worker cost: $${job.workerCost.toFixed(4)} (local models report $0).`,
+		`- Improver cost: $${job.improverCost.toFixed(4)}; worker cost: $${job.workerCost.toFixed(4)} (local models report $0).`,
 		`- Your real pi config during the job: ${changed.length ? `changed outside this tool: ${changed.join(", ")} (e.g. by your own pi session)` : "unchanged"}.`,
 		`- Records: \`${job.dir}\``,
 	);

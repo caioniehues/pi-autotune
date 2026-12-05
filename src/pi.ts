@@ -1,10 +1,10 @@
-import { createWriteStream, readFileSync } from "node:fs";
+import { createWriteStream } from "node:fs";
 import { basename } from "node:path";
 import { Effect } from "effect";
 import type { ChildProcessSpawner } from "effect/process/ChildProcessSpawner";
 import { parseEvents, type RunStats } from "./events.ts";
 import { run } from "./proc.ts";
-import { writeText } from "./util.ts";
+import { type FsError, readText, writeText } from "./util.ts";
 
 /**
  * How to start pi again from inside pi. Upstream pi runs as `node .../cli.js`; compiled
@@ -22,7 +22,7 @@ export const CHILD_ENV = "AUTOTUNE_CHILD";
 
 /**
  * How many runPi processes this one is nested in. A real chain is at most 3 deep (the user's pi,
- * a /learn run, a test inside it that calls runPi); deeper means a command that starts itself,
+ * a run in a /learn job, a test inside it that calls runPi); deeper means a command that starts itself,
  * such as the default piCommand from a script that is not pi.
  */
 export const DEPTH_ENV = "AUTOTUNE_DEPTH";
@@ -46,7 +46,7 @@ export interface PiResult extends RunStats {
 }
 
 /** One pi process in JSON mode. Interrupting it kills the whole process tree. */
-export const runPi = (r: PiRun): Effect.Effect<PiResult, never, ChildProcessSpawner> =>
+export const runPi = (r: PiRun): Effect.Effect<PiResult, FsError, ChildProcessSpawner> =>
 	Effect.gen(function* () {
 		const depth = Number(process.env[DEPTH_ENV] ?? 0);
 		if (depth >= MAX_DEPTH)
@@ -79,7 +79,7 @@ export const runPi = (r: PiRun): Effect.Effect<PiResult, never, ChildProcessSpaw
 			(out) => Effect.callback<void>((resume) => void out.end(() => resume(Effect.void))),
 		);
 		const secs = Math.round((Date.now() - t0) / 100) / 10;
-		writeText(r.eventsPath.replace(/\.jsonl$/, ".stderr"), p.stderr);
-		const stats = parseEvents(readFileSync(r.eventsPath, "utf8"));
+		yield* writeText(r.eventsPath.replace(/\.jsonl$/, ".stderr"), p.stderr);
+		const stats = parseEvents(yield* readText(r.eventsPath));
 		return { ...stats, rc: p.timedOut ? "timeout" : p.code, secs, stderrTail: p.stderr.slice(-2000) };
 	});

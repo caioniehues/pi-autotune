@@ -44,10 +44,10 @@ function setup() {
 		model: "fake/improver",
 		timeoutSec: 60,
 		piCommand: [process.execPath, script],
-		route: () => () => {},
+		route: () => () => Effect.void,
 		slot: Semaphore.makeUnsafe(1),
 		log: (l) => log.push(l),
-		ran: (spec) => ran.push(spec.record),
+		ran: (spec) => Effect.sync(() => void ran.push(spec.record)),
 	});
 	const calls = (): Array<{ argv: string[]; agentDir: string; cwd: string; harness: boolean; prompt: string }> =>
 		existsSync(callsFile) ? readFileSync(callsFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : [];

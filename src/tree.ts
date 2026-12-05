@@ -1,13 +1,18 @@
 import { chmodSync, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, sep } from "node:path";
-import { writeText } from "./util.ts";
+import type { Effect } from "effect";
+import { type FsError, fsTry, writeTextSync } from "./util.ts";
 
 /** A harness overlay: path relative to the pi agent dir -> file content. */
 export type Tree = Record<string, string>;
 
 const IGNORE = /(^|\/)(__pycache__|\.pytest_cache|node_modules|\.git)(\/|$)|\.pyc$|(^|\/)\.DS_Store$/;
 
-export function readTree(dir: string): Tree {
+export const readTree = (dir: string): Effect.Effect<Tree, FsError> => fsTry(() => readTreeSync(dir));
+
+export const writeTree = (tree: Tree, dir: string): Effect.Effect<void, FsError> => fsTry(() => writeTreeSync(tree, dir));
+
+export function readTreeSync(dir: string): Tree {
 	const out: Tree = {};
 	if (!existsSync(dir)) return out;
 	const walk = (d: string) => {
@@ -24,10 +29,10 @@ export function readTree(dir: string): Tree {
 	return out;
 }
 
-export function writeTree(tree: Tree, dir: string): void {
+export function writeTreeSync(tree: Tree, dir: string): void {
 	for (const [rel, text] of Object.entries(tree)) {
 		const p = join(dir, rel);
-		writeText(p, text);
+		writeTextSync(p, text);
 		if (rel.includes("/scripts/") || text.startsWith("#!")) chmodSync(p, 0o755);
 	}
 }

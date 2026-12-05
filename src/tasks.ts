@@ -1,13 +1,13 @@
-import { cpSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, join, relative, resolve, sep } from "node:path";
 import { blocks, Message, parseEvents } from "./events.ts";
 import { HEAVY, type EditCall, type SnapMeta, snapDir } from "./snapshot.ts";
 import { definedNames, distinctiveNames } from "./surface.ts";
-import { readTree, treeDiff } from "./tree.ts";
+import { readTreeSync, treeDiff } from "./tree.ts";
 import { Effect, Option, Schema } from "effect";
 import type { ChildProcessSpawner } from "effect/process/ChildProcessSpawner";
 import { run } from "./proc.ts";
-import { decodeJsonLines, readJsonAs, rmrf, sha256 } from "./util.ts";
+import { decodeJsonLines, exists, type FsError, fsTry, parseJson, readJsonAsSync, readText, rmrf, rmrfSync, sha256 } from "./util.ts";
 
 export interface Score {
 	passed: number;
@@ -22,19 +22,19 @@ export interface Task {
 	title: string;
 	prompt: string;
 	/** Create the agent's workspace under `dst`; returns the directory the agent starts in. */
-	prepareWorkspace(dst: string): Effect.Effect<string, never, ChildProcessSpawner>;
+	prepareWorkspace(dst: string): Effect.Effect<string, FsError, ChildProcessSpawner>;
 	/** Read-only copy of the task's inputs for the editors (no grader material). */
-	sourceForEditors(dst: string): Effect.Effect<void, never, ChildProcessSpawner>;
+	sourceForEditors(dst: string): Effect.Effect<void, FsError, ChildProcessSpawner>;
 	/** What a run changed, as a unified diff. */
-	deliverable(workspaceRoot: string): Effect.Effect<string, never, ChildProcessSpawner>;
+	deliverable(workspaceRoot: string): Effect.Effect<string, FsError, ChildProcessSpawner>;
 	/** Strings that must never appear in any model's context (grader paths). */
 	hiddenMarkers: string[];
 	/** Retrospective grader, only for --verify reports. Never steers anything. Null: no grade. */
 	check?: (workspaceRoot: string) => Effect.Effect<Score | null, never, ChildProcessSpawner>;
 	/** Distinctive names from this task's inputs, for the generality tripwire. */
-	names(touched: readonly string[]): string[];
+	names(touched: readonly string[]): Effect.Effect<string[], FsError>;
 	/** Content hash of everything the task consists of (frozen held-out sets). */
-	fingerprint(): string;
+	fingerprint(): Effect.Effect<string, FsError>;
 	/** The user's original interactive session as a trajectory, when the task came from one. */
 	original?: string;
 }
@@ -50,20 +50,34 @@ export interface Task {
  *   task.json     optional {"check": ["python3", "check.py"]} to run the grader another way
  * Everything outside workspace/ and task.md is hidden from every model.
  */
-export function loadFolderTasks(paths: string[]): Task[] {
-	const out: Task[] = [];
-	for (const p0 of paths) {
-		const p = resolve(p0);
-		if (!existsSync(p)) throw new Error(`no such task folder: ${p0}`);
-		if (existsSync(join(p, "task.md"))) out.push(folderTask(p));
-		else
-			for (const name of readdirSync(p).sort()) {
-				const d = join(p, name);
-				if (statSync(d).isDirectory() && existsSync(join(d, "task.md"))) out.push(folderTask(d));
+export const loadFolderTasks = (paths: string[]): Effect.Effect<Task[], TaskFolderInvalid | FsError> =>
+	Effect.gen(function* () {
+		const dirs = yield* fsTry(() => {
+			const out: string[] = [];
+			for (const p0 of paths) {
+				const p = resolve(p0);
+				if (!existsSync(p)) return `no such task folder: ${p0}`;
+				if (existsSync(join(p, "task.md"))) out.push(p);
+				else
+					for (const name of readdirSync(p).sort()) {
+						const d = join(p, name);
+						if (statSync(d).isDirectory() && existsSync(join(d, "task.md"))) out.push(d);
+					}
 			}
+			return out;
+		});
+		if (typeof dirs === "string") return yield* new TaskFolderInvalid({ reason: dirs });
+		if (!dirs.length) return yield* new TaskFolderInvalid({ reason: `no task folders (with task.md) under: ${paths.join(", ")}` });
+		const out: Task[] = [];
+		for (const d of dirs) out.push(yield* folderTask(d));
+		return out;
+	});
+
+/** A task folder given to /learn is missing or incomplete. */
+export class TaskFolderInvalid extends Schema.TaggedError<TaskFolderInvalid>()("TaskFolderInvalid", { reason: Schema.String }) {
+	override get message() {
+		return this.reason;
 	}
-	if (!out.length) throw new Error(`no task folders (with task.md) under: ${paths.join(", ")}`);
-	return out;
 }
 
 function listFiles(root: string, skip: (rel: string) => boolean = () => false): string[] {
@@ -84,23 +98,37 @@ function listFiles(root: string, skip: (rel: string) => boolean = () => false): 
 /** Optional task.json; an invalid one is ignored, as if it were missing. */
 const TaskJson = Schema.Struct({ check: Schema.optionalKey(Schema.NonEmptyArray(Schema.String)) });
 
-function folderTask(dir: string): Task {
-	const ws = join(dir, "workspace");
-	if (!existsSync(ws)) throw new Error(`${dir}: missing workspace/`);
-	const prompt = readFileSync(join(dir, "task.md"), "utf8");
-	const meta = readJsonAs(TaskJson, join(dir, "task.json"), {});
-	const checkCmd = meta.check ?? (existsSync(join(dir, "check")) ? [join(dir, "check")] : undefined);
-	const hidden = listFiles(dir, (rel) => rel === "workspace" || rel.startsWith("workspace/") || rel === "task.md");
-	const isNoise = (rel: string) => /(^|\/)(__pycache__|\.pytest_cache|node_modules)(\/|$)|\.pyc$/.test(rel);
-	const markers = new Set<string>([dir]);
-	for (const rel of hidden) {
-		if (isNoise(rel)) continue;
-		if (rel.includes("/")) markers.add(rel);
-		if (basename(rel).includes(".")) markers.add(basename(rel));
-	}
-	// A hidden file that shares its name with a workspace file is not a usable marker.
-	const wsNames = new Set(listFiles(ws).map((r) => basename(r)));
-	for (const m of [...markers]) if (wsNames.has(m)) markers.delete(m);
+/** The grader's last stdout line, when it reports a score. */
+const GraderScore = Schema.Struct({ passed: Schema.Number, total: Schema.Number });
+const decodeGraderScore = Schema.decodeUnknownOption(GraderScore);
+
+const folderTask = (dir: string): Effect.Effect<Task, TaskFolderInvalid | FsError> =>
+	Effect.gen(function* () {
+		const ws = join(dir, "workspace");
+		if (!(yield* exists(ws))) return yield* new TaskFolderInvalid({ reason: `${dir}: missing workspace/` });
+		const isNoise = (rel: string) => /(^|\/)(__pycache__|\.pytest_cache|node_modules)(\/|$)|\.pyc$/.test(rel);
+		const { prompt, checkCmd, markers } = yield* fsTry(() => {
+			const meta = readJsonAsSync(TaskJson, join(dir, "task.json"), {});
+			const hidden = listFiles(dir, (rel) => rel === "workspace" || rel.startsWith("workspace/") || rel === "task.md");
+			const markers = new Set<string>([dir]);
+			for (const rel of hidden) {
+				if (isNoise(rel)) continue;
+				if (rel.includes("/")) markers.add(rel);
+				if (basename(rel).includes(".")) markers.add(basename(rel));
+			}
+			// A hidden file that shares its name with a workspace file is not a usable marker.
+			const wsNames = new Set(listFiles(ws).map((r) => basename(r)));
+			for (const m of [...markers]) if (wsNames.has(m)) markers.delete(m);
+			return {
+				prompt: readFileSync(join(dir, "task.md"), "utf8"),
+				checkCmd: meta.check ?? (existsSync(join(dir, "check")) ? [join(dir, "check")] : undefined),
+				markers,
+			};
+		});
+		return folderTaskOf(dir, ws, prompt, checkCmd, markers, isNoise);
+	});
+
+function folderTaskOf(dir: string, ws: string, prompt: string, checkCmd: readonly string[] | undefined, markers: Set<string>, isNoise: (rel: string) => boolean): Task {
 	return {
 		id: basename(dir),
 		kind: "folder",
@@ -108,16 +136,16 @@ function folderTask(dir: string): Task {
 		prompt: `${prompt.trim()}\n\nWork in the current directory.`,
 		hiddenMarkers: [...markers],
 		prepareWorkspace: (dst) =>
-			Effect.sync(() => {
-				rmrf(dst);
+			fsTry(() => {
+				rmrfSync(dst);
 				cpSync(ws, dst, { recursive: true });
 				return dst;
 			}),
-		sourceForEditors: (dst) => Effect.sync(() => cpSync(ws, dst, { recursive: true, filter: (s) => !isNoise(relative(ws, s)) })),
+		sourceForEditors: (dst) => fsTry(() => cpSync(ws, dst, { recursive: true, filter: (s) => !isNoise(relative(ws, s)) })),
 		deliverable: (root) =>
-			Effect.sync(() => {
+			fsTry(() => {
 				const strip = (t: Record<string, string>) => Object.fromEntries(Object.entries(t).filter(([k]) => !isNoise(k)));
-				return treeDiff(strip(readTree(ws)), strip(readTree(root))) || "(no changes)";
+				return treeDiff(strip(readTreeSync(ws)), strip(readTreeSync(root))) || "(no changes)";
 			}),
 		check: checkCmd
 			? (root) =>
@@ -125,30 +153,28 @@ function folderTask(dir: string): Task {
 						const [c, ...a] = checkCmd;
 						const r = yield* run(c, [...a, root], { cwd: dir, timeoutMs: 300_000 });
 						const last = r.stdout.trim().split("\n").pop() ?? "";
-						try {
-							const j = JSON.parse(last) as { passed?: number; total?: number };
-							if (typeof j.passed === "number" && typeof j.total === "number" && j.total > 0)
-								return { passed: j.passed, total: j.total, detail: r.stdout.slice(-2000) };
-						} catch {
-							/* exit-code grader */
-						}
+						const score = decodeGraderScore(parseJson(last));
+						if (Option.isSome(score) && score.value.total > 0) return { passed: score.value.passed, total: score.value.total, detail: r.stdout.slice(-2000) };
+						// Otherwise an exit-code grader.
 						if (r.code === null) return null;
 						return { passed: r.code === 0 ? 1 : 0, total: 1, detail: (r.stdout + r.stderr).slice(-2000) };
 					})
 			: undefined,
-		names() {
-			const files = listFiles(ws, isNoise);
-			const names = files.map((f) => basename(f));
-			for (const f of files) {
-				if (/\.(py|ts|js|mjs|go|rs|java|rb|kt|swift|c|h|cpp|cs)$/.test(f))
-					names.push(...definedNames(readFileSync(join(ws, f), "utf8")));
-			}
-			return [...distinctiveNames(names)];
-		},
-		fingerprint() {
-			const files = listFiles(dir, isNoise);
-			return sha256(files.map((f) => `${f}\0${sha256(readFileSync(join(dir, f)))}`).join("\n"));
-		},
+		names: () =>
+			fsTry(() => {
+				const files = listFiles(ws, isNoise);
+				const names = files.map((f) => basename(f));
+				for (const f of files) {
+					if (/\.(py|ts|js|mjs|go|rs|java|rb|kt|swift|c|h|cpp|cs)$/.test(f))
+						names.push(...definedNames(readFileSync(join(ws, f), "utf8")));
+				}
+				return [...distinctiveNames(names)];
+			}),
+		fingerprint: () =>
+			fsTry(() => {
+				const files = listFiles(dir, isNoise);
+				return sha256(files.map((f) => `${f}\0${sha256(readFileSync(join(dir, f)))}`).join("\n"));
+			}),
 	};
 }
 
@@ -207,8 +233,10 @@ function activeBranch<E extends { id?: string; parentId?: string | null }>(entri
 }
 
 /** Read a pi session file: the user's requests, the model used, the edits made, the transcript. */
-export function readSession(file: string): SessionRecord {
-	const entries = decodeJsonLines(Entry, readFileSync(file, "utf8"));
+export const readSession = (file: string): Effect.Effect<SessionRecord, FsError> => Effect.map(readText(file), (text) => sessionRecord(file, text));
+
+function sessionRecord(file: string, text: string): SessionRecord {
+	const entries = decodeJsonLines(Entry, text);
 	const head = entries.find((e) => e.type === "session") ?? {};
 	const active = activeBranch(entries);
 	const prompts: string[] = [];
@@ -296,9 +324,9 @@ export function learnTask(rec: SessionRecord, snap: SnapMeta, work: string): Tas
 		Effect.flatMap(run("git", args, { timeoutMs: 120_000 }), (r) =>
 			r.code === 0 ? Effect.succeed(r) : Effect.die(new Error(`git ${args.join(" ")}: ${r.stderr.trim()}`)),
 		);
-	const prepare = (dst: string): Effect.Effect<string, never, ChildProcessSpawner> =>
+	const prepare = (dst: string): Effect.Effect<string, FsError, ChildProcessSpawner> =>
 		Effect.gen(function* () {
-			rmrf(dst);
+			yield* rmrf(dst);
 			if (snap.kind === "git") {
 				// A clone, never a worktree: nothing is written into the user's repository, and the
 				// remote is removed so a replayed request cannot push anywhere.
@@ -306,11 +334,11 @@ export function learnTask(rec: SessionRecord, snap: SnapMeta, work: string): Tas
 				yield* git(["-C", dst, "checkout", "--quiet", "--detach", snap.head!]);
 				yield* git(["-C", dst, "remote", "remove", "origin"]);
 				const patch = join(sd, "uncommitted.patch");
-				if (existsSync(patch) && statSync(patch).size) yield* git(["-C", dst, "apply", "--binary", "--whitespace=nowarn", patch]);
-				if (existsSync(join(sd, "untracked"))) cpSync(join(sd, "untracked"), dst, { recursive: true });
+				if (yield* fsTry(() => existsSync(patch) && statSync(patch).size > 0)) yield* git(["-C", dst, "apply", "--binary", "--whitespace=nowarn", patch]);
+				yield* fsTry(() => existsSync(join(sd, "untracked")) && cpSync(join(sd, "untracked"), dst, { recursive: true }));
 				return snap.sub ? join(dst, snap.sub) : dst;
 			}
-			cpSync(join(sd, "files"), dst, { recursive: true });
+			yield* fsTry(() => cpSync(join(sd, "files"), dst, { recursive: true }));
 			return dst;
 		});
 	return {
@@ -321,7 +349,7 @@ export function learnTask(rec: SessionRecord, snap: SnapMeta, work: string): Tas
 		hiddenMarkers: [],
 		original: rec.trajectory,
 		prepareWorkspace: prepare,
-		sourceForEditors: (dst) => Effect.andThen(prepare(dst), Effect.sync(() => rmrf(join(dst, ".git")))),
+		sourceForEditors: (dst) => Effect.andThen(prepare(dst), rmrf(join(dst, ".git"))),
 		deliverable: (root) =>
 			Effect.gen(function* () {
 				if (snap.kind === "git") {
@@ -329,21 +357,20 @@ export function learnTask(rec: SessionRecord, snap: SnapMeta, work: string): Tas
 					const d = yield* run("git", ["-C", root, "diff", "--no-color", "--no-ext-diff", "--", ".", ...HEAVY_SPECS], { timeoutMs: 60_000 });
 					return d.stdout.trim() ? d.stdout : "(no changes)";
 				}
-				return treeDiff(textTree(join(sd, "files")), textTree(root)) || "(no changes)";
+				return yield* fsTry(() => treeDiff(textTree(join(sd, "files")), textTree(root)) || "(no changes)");
 			}),
-		names(touched) {
-			const names: string[] = [];
-			const base = snap.kind === "git" ? null : join(sd, "files");
-			for (const rel of touched) {
-				names.push(basename(rel));
-				const p = base ? join(base, rel) : join(snap.root!, rel);
-				if (!rel.startsWith("..") && existsSync(p) && statSync(p).isFile() && statSync(p).size < 1_000_000)
-					names.push(...definedNames(readFileSync(p, "utf8")));
-			}
-			return [...distinctiveNames(names)];
-		},
-		fingerprint() {
-			return sha256(`${snap.sessionId}\0${rec.prompts.join("\0")}`);
-		},
+		names: (touched) =>
+			fsTry(() => {
+				const names: string[] = [];
+				const base = snap.kind === "git" ? null : join(sd, "files");
+				for (const rel of touched) {
+					names.push(basename(rel));
+					const p = base ? join(base, rel) : join(snap.root!, rel);
+					if (!rel.startsWith("..") && existsSync(p) && statSync(p).isFile() && statSync(p).size < 1_000_000)
+						names.push(...definedNames(readFileSync(p, "utf8")));
+				}
+				return [...distinctiveNames(names)];
+			}),
+		fingerprint: () => Effect.succeed(sha256(`${snap.sessionId}\0${rec.prompts.join("\0")}`)),
 	};
 }

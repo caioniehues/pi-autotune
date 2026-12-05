@@ -1,17 +1,24 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { readJson } from "./util.ts";
+import { type Effect, Schema } from "effect";
+import { type FsError, fsTry, readJsonAsSync } from "./util.ts";
+
+/** The part of the user's settings.json that names their default model. */
+const DefaultModel = Schema.Struct({ defaultProvider: Schema.optionalKey(Schema.String), defaultModel: Schema.optionalKey(Schema.String) });
 
 /**
  * The models this user actually uses, best first: their default model, their scoped
  * models, then the models that answered most in their recent sessions.
  */
-export function familiarModels(agentDir: string, scoped: string[], recentFiles = 30): string[] {
+export const familiarModels = (agentDir: string, scoped: string[], recentFiles = 30): Effect.Effect<string[], FsError> =>
+	fsTry(() => familiarModelsSync(agentDir, scoped, recentFiles));
+
+function familiarModelsSync(agentDir: string, scoped: string[], recentFiles: number): string[] {
 	const out: string[] = [];
 	const add = (m: string | undefined) => {
 		if (m && !out.includes(m)) out.push(m);
 	};
-	const s = readJson<{ defaultProvider?: string; defaultModel?: string }>(join(agentDir, "settings.json"), {});
+	const s = readJsonAsSync(DefaultModel, join(agentDir, "settings.json"), {});
 	if (s.defaultProvider && s.defaultModel) add(`${s.defaultProvider}/${s.defaultModel}`);
 	for (const m of scoped) add(m);
 	const counts = new Map<string, number>();

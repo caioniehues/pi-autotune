@@ -1,16 +1,16 @@
 import { cpSync, existsSync, readdirSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
-import { readTree, type Tree, treesEqual, under, writeTree } from "./tree.ts";
-import { Schema } from "effect";
-import { escapeRe, mkdirp, readJsonAs, rmrf, writeJson, writeText } from "./util.ts";
+import { type Effect, Schema } from "effect";
+import { readTreeSync, type Tree, treesEqual, under, writeTreeSync } from "./tree.ts";
+import { escapeRe, type FsError, fsTry, mkdirpSync, readJsonAsSync, rmrfSync, writeJsonSync, writeTextSync } from "./util.ts";
 
 /*
- * The experience library R of the improvement harness (Harness², §2.3, Eq. 4):
+ * The library R of the improvement harness (Harness², §2.3, Eq. 4):
  *
  *     R_{t+1} = Update(R_t, H*_t, D_t)
  *
  * Each entry is the full adopted harness of a task plus an EXPERIENCE.md (situation,
- * lessons, supporting evidence), added only when an execution contrast supports it, and
+ * lessons, supporting evidence), added only when a contrast between runs supports it, and
  * listed in an index that later sessions inspect on demand. Later editors reuse entries
  * selectively, through Propose, and re-verify them.
  *
@@ -103,6 +103,29 @@ function cueOf(experience: string): string {
 	return (m ? m[1] : experience).replace(/\s+/g, " ").trim().slice(0, 220);
 }
 
+/** The library entries that notes name: as `<entry>/` or the bare entry id. */
+export function citedIn(entries: readonly string[], notes: string): string[] {
+	return entries.filter((e) => new RegExp(`(?<![\\w-])${escapeRe(e)}(?![\\w-])`).test(notes));
+}
+
+/** Which library entries a task's editors and composer named. */
+export interface Citations {
+	/** Named anywhere in the editors' or the composer's notes. */
+	cited: string[];
+	/** Named on a composer line that kept or revised a component. */
+	kept: string[];
+}
+
+/** Read the citations out of the free-text notes that the editors and the composer wrote. */
+export function citations(entries: readonly string[], editorNotes: readonly string[], composeNotes: string): Citations {
+	const keptLines = composeNotes.split("\n").filter((l) => /^[\s>*`-]*(kept|revised)\b/i.test(l)).join("\n");
+	return { cited: citedIn(entries, [...editorNotes, composeNotes].join("\n")), kept: citedIn(entries, keptLines) };
+}
+
+/**
+ * The library on disk. Every public method is an Effect; the private `...Sync` helpers do the
+ * file work and run only inside one of them.
+ */
 export class Library {
 	readonly dir: string;
 	constructor(dir: string) {
@@ -110,30 +133,115 @@ export class Library {
 	}
 
 	/** Active entries, oldest first. */
-	entries(): string[] {
-		if (!existsSync(this.dir)) return [];
-		return readdirSync(this.dir)
-			.filter((e) => e !== ARCHIVE && existsSync(join(this.dir, e, "EXPERIENCE.md")))
-			.filter((e) => this.stats(e).status === "active")
-			.sort((a, b) => this.stats(a).created.localeCompare(this.stats(b).created));
+	entries(): Effect.Effect<string[], FsError> {
+		return fsTry(() => this.entriesSync());
 	}
 
-	experience(e: string): string {
-		return readFileSync(join(this.dir, e, "EXPERIENCE.md"), "utf8");
+	experience(e: string): Effect.Effect<string, FsError> {
+		return fsTry(() => this.experienceSync(e));
 	}
 
-	harness(e: string): Tree {
-		return readTree(join(this.dir, e, "harness"));
+	harness(e: string): Effect.Effect<Tree, FsError> {
+		return fsTry(() => this.harnessSync(e));
 	}
 
-	names(e: string): string[] {
-		return [...readJsonAs(Schema.Array(Schema.String), join(this.dir, e, "names.json"), [])];
+	names(e: string): Effect.Effect<string[], FsError> {
+		return fsTry(() => [...readJsonAsSync(Schema.Array(Schema.String), join(this.dir, e, "names.json"), [])]);
 	}
 
 	/** Missing or unreadable stats get defaults, with the domain read from EXPERIENCE.md. */
-	stats(e: string): EntryStats {
-		const s = readJsonAs(StatsFile, join(this.dir, e, "stats.json"), {});
-		const exp = existsSync(join(this.dir, e, "EXPERIENCE.md")) ? this.experience(e) : "";
+	stats(e: string): Effect.Effect<EntryStats, FsError> {
+		return fsTry(() => this.statsSync(e));
+	}
+
+	/**
+	 * How a task used the entries it could see (all but its own): cited by name in the notes,
+	 * material taken into a candidate (provenance), and whether that material survived probe
+	 * and compose into the adopted harness. Also returns the adopted harness's provenance.
+	 */
+	assessReuse(o: { task: string; base: Tree; candidates: Tree[]; adopted: Tree; citations: Citations }): Effect.Effect<{ used: UsedEntry[]; provenance: Record<string, number> }, FsError> {
+		return fsTry(() => {
+			const changed = !treesEqual(o.adopted, o.base);
+			const entries = this.entriesSync().filter((x) => x !== o.task);
+			const harness = (e: string) => this.harnessSync(e);
+			const provAdopted = changed ? provenance(o.adopted, o.base, entries, harness) : {};
+			const provCands = o.candidates.map((c) => provenance(c, o.base, entries, harness));
+			const used = entries
+				.map((e) => {
+					const containment = Math.max(0, ...provCands.map((pc) => pc[e] ?? 0));
+					return { entry: e, cited: o.citations.cited.includes(e), containment, kept: changed && ((provAdopted[e] ?? 0) >= REUSE_MIN || o.citations.kept.includes(e)) };
+				})
+				.filter((u) => u.cited || u.containment >= REUSE_MIN);
+			return { used, provenance: provAdopted };
+		});
+	}
+
+	/**
+	 * R_{t+1} = Update(R_t, H*_t, D_t) after one task: record each use, apply the reflector's
+	 * rewrites of the entries the task used, and add the task's own entry when the reflector
+	 * wrote an experience. A rewrite counts only when it changes the entry and is still an
+	 * experience note (a "## Lessons" section) or a retirement ("## Status" retired), not a wipe.
+	 */
+	update(o: { job: string; task: string; used: UsedEntry[]; rewrites: Record<string, string>; experience: string | null; adopted: Tree; names: string[] }): Effect.Effect<UpdateResult, FsError> {
+		return fsTry(() => {
+			const at = new Date().toISOString();
+			for (const u of o.used) this.recordUse(u.entry, { job: o.job, task: o.task, at, cited: u.cited, containment: u.containment, kept: u.kept });
+			const result: UpdateResult = { revised: [], retired: [], added: false };
+			for (const [e, text] of Object.entries(o.rewrites)) {
+				const why = retiredReason(text);
+				if (text === this.experienceSync(e) || !(/^##\s*Lessons/im.test(text) || why)) continue;
+				this.revise(e, text, o.job, o.task, why ? `retired: ${why}` : "revised with this task's evidence");
+				result.revised.push(e);
+				if (why) {
+					this.retire(e, why);
+					result.retired.push(e);
+				}
+			}
+			if (o.experience) {
+				this.add(o.task, o.adopted, o.experience, o.names, o.job, o.task);
+				result.added = true;
+			}
+			this.writeIndex();
+			return result;
+		});
+	}
+
+	/** One line per active entry, grouped by domain, with its reuse history. */
+	indexText(exclude: string[] = []): Effect.Effect<string, FsError> {
+		return fsTry(() => this.indexTextSync(exclude));
+	}
+
+	/** What a model session gets, under `library/`: active entries (harness + EXPERIENCE.md) and the index. */
+	exportTree(exclude: string[] = []): Effect.Effect<Tree, FsError> {
+		return fsTry(() => {
+			const out: Tree = { "library/INDEX.md": this.indexTextSync(exclude) };
+			for (const e of this.entriesSync().filter((x) => !exclude.includes(x))) {
+				Object.assign(out, under(`library/${e}/harness`, this.harnessSync(e)));
+				out[`library/${e}/EXPERIENCE.md`] = this.experienceSync(e);
+			}
+			return out;
+		});
+	}
+
+	private entriesSync(): string[] {
+		if (!existsSync(this.dir)) return [];
+		return readdirSync(this.dir)
+			.filter((e) => e !== ARCHIVE && existsSync(join(this.dir, e, "EXPERIENCE.md")))
+			.filter((e) => this.statsSync(e).status === "active")
+			.sort((a, b) => this.statsSync(a).created.localeCompare(this.statsSync(b).created));
+	}
+
+	private experienceSync(e: string): string {
+		return readFileSync(join(this.dir, e, "EXPERIENCE.md"), "utf8");
+	}
+
+	private harnessSync(e: string): Tree {
+		return readTreeSync(join(this.dir, e, "harness"));
+	}
+
+	private statsSync(e: string): EntryStats {
+		const s = readJsonAsSync(StatsFile, join(this.dir, e, "stats.json"), {});
+		const exp = existsSync(join(this.dir, e, "EXPERIENCE.md")) ? this.experienceSync(e) : "";
 		return {
 			domain: s.domain ?? domainOf(exp),
 			created: s.created ?? "",
@@ -147,18 +255,18 @@ export class Library {
 	}
 
 	private saveStats(e: string, s: EntryStats): void {
-		writeJson(join(this.dir, e, "stats.json"), s);
+		writeJsonSync(join(this.dir, e, "stats.json"), s);
 	}
 
 	private add(e: string, harness: Tree, experience: string, names: string[], job: string, task: string): void {
 		const d = join(this.dir, e);
 		// Re-learning the same task replaces its entry but keeps the entry's track record.
-		const prior = existsSync(join(d, "EXPERIENCE.md")) ? this.stats(e) : null;
+		const prior = existsSync(join(d, "EXPERIENCE.md")) ? this.statsSync(e) : null;
 		if (prior) cpSync(join(d, "EXPERIENCE.md"), join(this.dir, `${e}.EXPERIENCE.prev.md`));
-		rmrf(d);
-		writeTree(harness, join(d, "harness"));
-		writeText(join(d, "EXPERIENCE.md"), experience);
-		writeJson(join(d, "names.json"), names);
+		rmrfSync(d);
+		writeTreeSync(harness, join(d, "harness"));
+		writeTextSync(join(d, "EXPERIENCE.md"), experience);
+		writeJsonSync(join(d, "names.json"), names);
 		this.saveStats(e, {
 			domain: domainOf(experience),
 			created: prior?.created || new Date().toISOString(),
@@ -168,21 +276,20 @@ export class Library {
 			revisions: [...(prior?.revisions ?? []), ...(prior ? [{ job, task, at: new Date().toISOString(), summary: "re-learned from the same task" }] : [])],
 			status: "active",
 		});
-		this.writeIndex();
 	}
 
 	private recordUse(e: string, use: Use): void {
-		const s = this.stats(e);
+		const s = this.statsSync(e);
 		s.uses.push(use);
 		this.saveStats(e, s);
 	}
 
 	/** Replace an entry's EXPERIENCE.md with the reflector's revision; the old one is kept. */
 	private revise(e: string, experience: string, job: string, task: string, summary: string): void {
-		const s = this.stats(e);
+		const s = this.statsSync(e);
 		const n = s.revisions.length + 1;
 		cpSync(join(this.dir, e, "EXPERIENCE.md"), join(this.dir, e, `EXPERIENCE.v${n}.md`));
-		writeText(join(this.dir, e, "EXPERIENCE.md"), experience);
+		writeTextSync(join(this.dir, e, "EXPERIENCE.md"), experience);
 		s.revisions.push({ job, task, at: new Date().toISOString(), summary });
 		s.domain = domainOf(experience) === "general" ? s.domain : domainOf(experience);
 		this.saveStats(e, s);
@@ -190,70 +297,19 @@ export class Library {
 
 	/** Retired entries leave the index and every model's context; nothing is deleted. */
 	private retire(e: string, reason: string): void {
-		const s = this.stats(e);
+		const s = this.statsSync(e);
 		s.status = "retired";
 		s.retiredReason = reason;
 		this.saveStats(e, s);
-		mkdirp(join(this.dir, ARCHIVE));
-		rmrf(join(this.dir, ARCHIVE, e));
+		mkdirpSync(join(this.dir, ARCHIVE));
+		rmrfSync(join(this.dir, ARCHIVE, e));
 		renameSync(join(this.dir, e), join(this.dir, ARCHIVE, e));
 	}
 
-	/**
-	 * How a task used the entries it could see (all but its own): cited by name in the notes,
-	 * material taken into a candidate (provenance), and whether that material survived probe
-	 * and compose into the adopted harness. Also returns the adopted harness's provenance.
-	 */
-	assessReuse(o: { task: string; base: Tree; candidates: Tree[]; adopted: Tree; editorNotes: string[]; composeNotes: string }): { used: UsedEntry[]; provenance: Record<string, number> } {
-		const changed = !treesEqual(o.adopted, o.base);
-		const entries = this.entries().filter((x) => x !== o.task);
-		const provAdopted = changed ? provenance(o.adopted, o.base, this, entries) : {};
-		const provCands = o.candidates.map((c) => provenance(c, o.base, this, entries));
-		const cited = this.cited([...o.editorNotes, o.composeNotes].join("\n"));
-		const keptLines = o.composeNotes.split("\n").filter((l) => /^[\s>*`-]*(kept|revised)\b/i.test(l)).join("\n");
-		const citedKept = this.cited(keptLines);
-		const used = entries
-			.map((e) => {
-				const containment = Math.max(0, ...provCands.map((pc) => pc[e] ?? 0));
-				return { entry: e, cited: cited.includes(e), containment, kept: changed && ((provAdopted[e] ?? 0) >= REUSE_MIN || citedKept.includes(e)) };
-			})
-			.filter((u) => u.cited || u.containment >= REUSE_MIN);
-		return { used, provenance: provAdopted };
-	}
-
-	/**
-	 * R_{t+1} = Update(R_t, H*_t, D_t) after one task: record each use, apply the reflector's
-	 * rewrites of the entries the task used, and add the task's own entry when the reflector
-	 * wrote an experience. A rewrite counts only when it changes the entry and is still an
-	 * experience note (a "## Lessons" section) or a retirement ("## Status" retired), not a wipe.
-	 */
-	update(o: { job: string; task: string; used: UsedEntry[]; rewrites: Record<string, string>; experience: string | null; adopted: Tree; names: string[] }): UpdateResult {
-		const at = new Date().toISOString();
-		for (const u of o.used) this.recordUse(u.entry, { job: o.job, task: o.task, at, cited: u.cited, containment: u.containment, kept: u.kept });
-		const result: UpdateResult = { revised: [], retired: [], added: false };
-		for (const [e, text] of Object.entries(o.rewrites)) {
-			const why = retiredReason(text);
-			if (text === this.experience(e) || !(/^##\s*Lessons/im.test(text) || why)) continue;
-			this.revise(e, text, o.job, o.task, why ? `retired: ${why}` : "revised with this task's evidence");
-			result.revised.push(e);
-			if (why) {
-				this.retire(e, why);
-				result.retired.push(e);
-			}
-		}
-		if (o.experience) {
-			this.add(o.task, o.adopted, o.experience, o.names, o.job, o.task);
-			result.added = true;
-		}
-		this.writeIndex();
-		return result;
-	}
-
-	/** One line per active entry, grouped by domain, with its reuse history. */
-	indexText(exclude: string[] = []): string {
-		const rows = this.entries()
+	private indexTextSync(exclude: string[]): string {
+		const rows = this.entriesSync()
 			.filter((e) => !exclude.includes(e))
-			.map((e) => ({ e, s: this.stats(e) }));
+			.map((e) => ({ e, s: this.statsSync(e) }));
 		const domains = [...new Set(rows.map((r) => r.s.domain))].sort();
 		const out = ["# Library index", ""];
 		if (!rows.length) out.push("(empty)");
@@ -263,31 +319,16 @@ export class Library {
 				const reused = s.uses.length;
 				const kept = s.uses.filter((u) => u.kept).length;
 				const hist = reused ? `reused ${reused}×, kept after probing ${kept}×` : "not reused yet";
-				out.push(`- \`${e}/\`: ${cueOf(this.experience(e))}  _(${hist}${s.revisions.length ? `; revised ${s.revisions.length}×` : ""})_`);
+				out.push(`- \`${e}/\`: ${cueOf(this.experienceSync(e))}  _(${hist}${s.revisions.length ? `; revised ${s.revisions.length}×` : ""})_`);
 			}
 			out.push("");
 		}
 		return `${out.join("\n").trimEnd()}\n`;
 	}
 
-	writeIndex(): void {
-		mkdirp(this.dir);
-		writeText(join(this.dir, "INDEX.md"), this.indexText());
-	}
-
-	/** What a model session gets, under `library/`: active entries (harness + EXPERIENCE.md) and the index. */
-	exportTree(exclude: string[] = []): Tree {
-		const out: Tree = { "library/INDEX.md": this.indexText(exclude) };
-		for (const e of this.entries().filter((x) => !exclude.includes(x))) {
-			Object.assign(out, under(`library/${e}/harness`, this.harness(e)));
-			out[`library/${e}/EXPERIENCE.md`] = this.experience(e);
-		}
-		return out;
-	}
-
-	/** Entries named in editor/composer notes, as `<entry>/` or the bare entry id. */
-	cited(notes: string): string[] {
-		return this.entries().filter((e) => new RegExp(`(?<![\\w-])${escapeRe(e)}(?![\\w-])`).test(notes));
+	private writeIndex(): void {
+		mkdirpSync(this.dir);
+		writeTextSync(join(this.dir, "INDEX.md"), this.indexTextSync([]));
 	}
 }
 
@@ -315,10 +356,10 @@ export function containment(next: string, base: string, source: string): number 
 }
 
 /** Per library entry: how much of `tree` (over `base`) came from that entry, same component paths. */
-export function provenance(tree: Tree, base: Tree, lib: Library, entries = lib.entries()): Record<string, number> {
+export function provenance(tree: Tree, base: Tree, entries: readonly string[], harness: (entry: string) => Tree): Record<string, number> {
 	const out: Record<string, number> = {};
 	for (const e of entries) {
-		const h = lib.harness(e);
+		const h = harness(e);
 		let added = 0;
 		let found = 0;
 		for (const [path, text] of Object.entries(tree)) {

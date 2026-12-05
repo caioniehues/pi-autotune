@@ -1,10 +1,9 @@
-import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { Schema } from "effect";
+import { Effect, Schema } from "effect";
 import { STATE_DIR_NAME } from "./agentdir.ts";
 import type { Tree } from "./tree.ts";
-import { parseJson, readJsonAs, writeJson } from "./util.ts";
+import { exists, type FsError, parseJson, readJsonAs, readText, writeJson } from "./util.ts";
 
 export interface Config {
 	/** The model being improved (provider/model). Default: the session's current model. */
@@ -63,23 +62,18 @@ export class ConfigInvalid extends Schema.TaggedError<ConfigInvalid>()("ConfigIn
 	}
 }
 
-/** The config with defaults filled in. Throws ConfigInvalid for a config.json that does not decode. */
-export function loadConfig(p: Paths): Config {
-	const file = join(p.state, "config.json");
-	if (!existsSync(file)) return { ...DEFAULTS };
-	const text = readFileSync(file, "utf8");
-	const json = parseJson(text);
-	if (json === undefined) throw new ConfigInvalid({ file, issue: "not JSON" });
-	try {
-		return { ...DEFAULTS, ...Schema.decodeUnknownSync(ConfigFile)(json) };
-	} catch (e) {
-		throw new ConfigInvalid({ file, issue: (e as Error).message });
-	}
-}
+/** The config with defaults filled in. Fails with ConfigInvalid for a config.json that does not decode. */
+export const loadConfig = (p: Paths): Effect.Effect<Config, ConfigInvalid | FsError> =>
+	Effect.gen(function* () {
+		const file = join(p.state, "config.json");
+		if (!(yield* exists(file))) return { ...DEFAULTS };
+		const json = parseJson(yield* readText(file));
+		if (json === undefined) return yield* new ConfigInvalid({ file, issue: "not JSON" });
+		const c = yield* Schema.decodeUnknownEffect(ConfigFile)(json).pipe(Effect.mapError((e) => new ConfigInvalid({ file, issue: e.message })));
+		return { ...DEFAULTS, ...c };
+	});
 
-export function saveConfig(p: Paths, c: Config): void {
-	writeJson(join(p.state, "config.json"), c);
-}
+export const saveConfig = (p: Paths, c: Config): Effect.Effect<void, FsError> => writeJson(join(p.state, "config.json"), c);
 
 /** What /learn applied last time (the part of the harness it owns and may replace). */
 export interface Installed {
@@ -89,7 +83,8 @@ export interface Installed {
 	backup: string;
 }
 
-const InstalledFile = Schema.Struct({
+/** installed.json. */
+export const InstalledFile = Schema.Struct({
 	overlay: Schema.Record(Schema.String, Schema.String),
 	installedAt: Schema.String,
 	job: Schema.String,
@@ -97,6 +92,4 @@ const InstalledFile = Schema.Struct({
 });
 
 /** Null when nothing was applied, or when installed.json is unreadable. */
-export function loadInstalled(p: Paths): Installed | null {
-	return readJsonAs(Schema.NullOr(InstalledFile), join(p.state, "installed.json"), null);
-}
+export const loadInstalled = (p: Paths): Effect.Effect<Installed | null> => readJsonAs(Schema.NullOr(InstalledFile), join(p.state, "installed.json"), null);

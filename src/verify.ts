@@ -7,6 +7,7 @@ import type { ArmRow } from "./runs.ts";
 import { permTest, stratifiedPerm } from "./stats.ts";
 import type { Task } from "./tasks.ts";
 import type { Tree } from "./tree.ts";
+import type { FsError } from "./util.ts";
 
 /** Held-out tasks changed after they were frozen, so a report on them would be invalid. */
 export class VerifyTasksChanged extends Schema.TaggedError<VerifyTasksChanged>()("VerifyTasksChanged", {}) {
@@ -14,6 +15,10 @@ export class VerifyTasksChanged extends Schema.TaggedError<VerifyTasksChanged>()
 		return "verify tasks changed after they were frozen; refusing to report on them";
 	}
 }
+
+/** Every held-out task still has the fingerprint it had when the job started. */
+const unchanged = (tasks: Task[], frozen: Record<string, string>): Effect.Effect<boolean, FsError> =>
+	Effect.map(Effect.forEach(tasks, (t) => t.fingerprint()), (fps) => fps.every((fp, i) => frozen[tasks[i].id] === fp));
 
 export interface VerifyRow {
 	task: string;
@@ -42,9 +47,9 @@ export const verify = (
 	proposed: Tree,
 	frozen: Record<string, string>,
 	onProgress: (done: number, total: number) => void,
-): Effect.Effect<VerifyResult, VerifyTasksChanged, ChildProcessSpawner> =>
+): Effect.Effect<VerifyResult, VerifyTasksChanged | FsError, ChildProcessSpawner> =>
 	Effect.gen(function* () {
-		const fingerprintsOk = tasks.every((t) => frozen[t.id] === t.fingerprint());
+		const fingerprintsOk = yield* unchanged(tasks, frozen);
 		if (!fingerprintsOk) return yield* new VerifyTasksChanged();
 		const order: Array<[Task, Tree, string]> = [];
 		for (let i = 1; i <= n; i++)
@@ -63,8 +68,8 @@ export const verify = (
 		const rows: VerifyRow[] = [];
 		const groups: Array<[number[], number[]]> = [];
 		for (const t of tasks) {
-			const [cur, fc] = job.runs.arm(t.id, "verify_current", n, current);
-			const [pro, fp] = job.runs.arm(t.id, "verify_proposed", n, proposed);
+			const [cur, fc] = yield* job.runs.arm(t.id, "verify_current", n, current);
+			const [pro, fp] = yield* job.runs.arm(t.id, "verify_proposed", n, proposed);
 			const p = fc.length && fp.length ? permTest(fc, fp) : null;
 			if (p !== null) groups.push([fc, fp]);
 			rows.push({ task: t.id, current: cur, proposed: pro, p });
@@ -126,9 +131,9 @@ export const ablateLibrary = (
 	lib: Library,
 	frozen: Record<string, string>,
 	onProgress: (detail: string) => void,
-): Effect.Effect<AblationResult, VerifyTasksChanged | LeakDetected, ChildProcessSpawner> =>
+): Effect.Effect<AblationResult, VerifyTasksChanged | LeakDetected | FsError, ChildProcessSpawner> =>
 	Effect.gen(function* () {
-		if (!tasks.every((t) => frozen[t.id] === t.fingerprint())) return yield* new VerifyTasksChanged();
+		if (!(yield* unchanged(tasks, frozen))) return yield* new VerifyTasksChanged();
 		const rows: AblationRow[] = [];
 		const groups: Array<[number[], number[]]> = [];
 		for (const [k, t] of tasks.entries()) {
@@ -144,8 +149,8 @@ export const ablateLibrary = (
 				];
 				for (const [ov, lab] of i % 2 ? arms : arms.reverse()) yield* job.execute(t, ov, lab);
 			}
-			const [rl, fl] = job.runs.arm(t.id, "ablate_lib", n, a.adopted);
-			const [rn, fn] = job.runs.arm(t.id, "ablate_nolib", n, b.adopted);
+			const [rl, fl] = yield* job.runs.arm(t.id, "ablate_lib", n, a.adopted);
+			const [rn, fn] = yield* job.runs.arm(t.id, "ablate_nolib", n, b.adopted);
 			const p = fl.length && fn.length ? permTest(fn, fl) : null;
 			if (p !== null) groups.push([fn, fl]);
 			rows.push({
@@ -158,7 +163,7 @@ export const ablateLibrary = (
 				changed: { withLib: a.adoptedChanged, withoutLib: b.adoptedChanged },
 			});
 		}
-		return { rows, pooledP: groups.length ? stratifiedPerm(groups) : null, entries: lib.entries().length };
+		return { rows, pooledP: groups.length ? stratifiedPerm(groups) : null, entries: (yield* lib.entries()).length };
 	});
 
 export function ablationTable(r: AblationResult): string {

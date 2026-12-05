@@ -15,7 +15,10 @@
 - The check for grader material now reads every file in a model's workspace. Before, it
   skipped files of 5 MB or more.
 - `/learn undo` also removes the empty folders that the apply created (for example
-  `skills/`).
+  `skills/`). Empty folders that you had before the apply stay.
+- With `--verify`, the number of runs that `/learn` shows when it starts is now a true
+  maximum. Before, it left out the library test when the library was empty at the start,
+  although the job's own tasks can add the entries that the test needs.
 - `/learn undo`, `/learn stop`, `/learn help` and `/learn model` run with one Enter. Before,
   the first Enter only accepted the completion menu.
 

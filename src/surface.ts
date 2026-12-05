@@ -1,12 +1,11 @@
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { existsSync } from "node:fs";
 import { Effect } from "effect";
 import type { ChildProcessSpawner } from "effect/process/ChildProcessSpawner";
 import { run } from "./proc.ts";
 import { type Tree, writeTree } from "./tree.ts";
-import { escapeRe, rmrf } from "./util.ts";
+import { escapeRe, type FsError, fsTry, rmrf } from "./util.ts";
 
 /*
  * The editable surface: an overlay on the user's pi agent dir. Each part uses a mechanism
@@ -95,15 +94,15 @@ function onPath(bin: string): boolean {
  * Bundled scripts must run on this machine: a shebang whose interpreter is on PATH, and a
  * clean syntax check for the languages we can check without executing anything.
  */
-export const checkScripts = (tree: Tree): Effect.Effect<string[], never, ChildProcessSpawner> => {
+export const checkScripts = (tree: Tree): Effect.Effect<string[], FsError, ChildProcessSpawner> => {
 	const scripts = Object.keys(tree).filter((r) => /^skills\/[^/]+\/scripts\/[^/]+$/.test(r));
 	if (!scripts.length) return Effect.succeed([]);
 	return Effect.acquireUseRelease(
-		Effect.sync(() => mkdtempSync(join(tmpdir(), "pi-autotune-scripts-"))),
+		fsTry(() => mkdtempSync(join(tmpdir(), "pi-autotune-scripts-"))),
 		(dir) =>
 			Effect.gen(function* () {
 				const errs: string[] = [];
-				writeTree(tree, dir);
+				yield* writeTree(tree, dir);
 				for (const rel of scripts) {
 					const text = tree[rel];
 					const she = /^#!\s*(\S+)(?:\s+(\S+))?/.exec(text);
@@ -112,7 +111,7 @@ export const checkScripts = (tree: Tree): Effect.Effect<string[], never, ChildPr
 						continue;
 					}
 					const interp = she[1].endsWith("/env") ? she[2] : she[1];
-					if (!interp || !onPath(interp)) {
+					if (!interp || !(yield* Effect.sync(() => onPath(interp)))) {
 						errs.push(`${rel}: interpreter \`${interp}\` is not installed on this machine; use python3 or sh`);
 						continue;
 					}
@@ -132,7 +131,7 @@ export const checkScripts = (tree: Tree): Effect.Effect<string[], never, ChildPr
 				}
 				return errs;
 			}),
-		(dir) => Effect.sync(() => rmrf(dir)),
+		(dir) => Effect.orDie(rmrf(dir)),
 	);
 };
 

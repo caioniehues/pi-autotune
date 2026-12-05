@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, wri
 import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { Effect } from "effect";
 import fc from "fast-check";
 import { conflicts, stripOwned } from "../src/agentdir.ts";
 import type { Paths } from "../src/config.ts";
@@ -11,6 +12,8 @@ import { install } from "../src/install.ts";
 import { readSession } from "../src/tasks.ts";
 import type { Tree } from "../src/tree.ts";
 import { tempDirs } from "./tmp.ts";
+
+const sync = <A, E>(e: Effect.Effect<A, E>): A => Effect.runSync(e);
 
 const tmp = tempDirs("pi-autotune-prop-");
 
@@ -50,16 +53,16 @@ const PATHS = ["APPEND_SYSTEM.md", "extensions/a.ts", "extensions/b.ts", "skills
 const treeOf = (paths: string[], text: string): Tree => Object.fromEntries(paths.map((p) => [p, `${text} ${p}\n`]));
 const skillOf = (rel: string) => /^skills\/([^/]+)\//.exec(rel)?.[1];
 
-test("property: conflicts() names exactly what the overlay would overwrite after the owned overlay is removed", () => {
+test("property: sync(conflicts()) names exactly what the overlay would overwrite after the owned overlay is removed", () => {
 	const root = tmp();
 	fc.assert(
 		fc.property(fc.subarray(PATHS), fc.subarray(PATHS), fc.subarray(PATHS), (existing, owned, overlay) =>
 			inFolder(root, (dir) => {
 				write(dir, treeOf(existing, "theirs"));
 				const ov = treeOf(overlay, "ours");
-				const got = conflicts(dir, ov, treeOf(owned, "old"));
+				const got = sync(conflicts(dir, ov, treeOf(owned, "old")));
 				// Oracle: remove the owned overlay for real, then look at what is still there.
-				stripOwned(dir, treeOf(owned, "old"));
+				sync(stripOwned(dir, treeOf(owned, "old")));
 				const expected = new Set<string>();
 				for (const rel of overlay) {
 					if (rel === "APPEND_SYSTEM.md") continue;
@@ -82,7 +85,7 @@ test("property: install either applies the overlay or changes nothing", () => {
 				const p: Paths = { agentDir: agent, state: join(agent, "pi-autotune"), work: join(agent, "work") };
 				write(agent, treeOf(existing, "theirs"));
 				try {
-					install(p, treeOf(first, "first"), "j1");
+					sync(install(p, treeOf(first, "first"), "j1"));
 				} catch {
 					/* the first overlay may clash too; then nothing was installed */
 				}
@@ -90,7 +93,7 @@ test("property: install either applies the overlay or changes nothing", () => {
 				const next = treeOf(second, "second");
 				let applied = true;
 				try {
-					install(p, next, "j2");
+					sync(install(p, next, "j2"));
 				} catch (e) {
 					applied = false;
 					assert.match((e as Error).message, /^Not applied: .*Nothing was changed\.$/);
@@ -152,7 +155,7 @@ test("property: readSession follows the same branch as pi's own SessionManager",
 					const text = typeof c === "string" ? c : c.map((b) => (b.type === "text" ? b.text : "")).join("");
 					return text.startsWith("/") ? [] : [text];
 				});
-				assert.deepEqual(readSession(file).prompts, prompts);
+				assert.deepEqual(sync(readSession(file)).prompts, prompts);
 			}),
 		),
 		{ numRuns: 1000 },

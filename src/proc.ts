@@ -58,7 +58,7 @@ export const run = (cmd: string, args: string[], opts: ProcOptions = {}): Effect
 				Effect.orElseSucceed(() => null),
 			);
 			const code = opts.timeoutMs ? yield* Effect.timeoutOption(exit, opts.timeoutMs) : Option.some(yield* exit);
-			if (Option.isNone(code)) killTree(handle.pid);
+			if (Option.isNone(code)) yield* Effect.sync(() => killTree(handle.pid));
 			// Never wait on a pipe some stray process still holds open.
 			yield* Fiber.joinAll(readers).pipe(Effect.timeoutOption(3000));
 			return { code: Option.getOrNull(code), stdout: out.text, stderr: err.text, timedOut: Option.isNone(code) };

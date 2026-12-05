@@ -6,7 +6,7 @@ import { makeEditorAgent } from "./agentdir.ts";
 import { markerPattern } from "./events.ts";
 import { runPi } from "./pi.ts";
 import { readTree, type Tree, writeTree } from "./tree.ts";
-import { mkdirp, readJsonAs, rmrf, writeJson, writeText } from "./util.ts";
+import { type FsError, fsTry, mkdirp, readJsonAs, rmrf, writeJson, writeText } from "./util.ts";
 
 /*
  * An improver session: one pi session on the improver model, in a throwaway workspace that
@@ -33,13 +33,13 @@ export interface Spec {
 	/** Files the session reads, relative to `context/`. */
 	context: Tree;
 	/** Writes the task's input files into `context/source/`. */
-	source?: (dst: string) => Effect.Effect<void, never, ChildProcessSpawner>;
+	source?: (dst: string) => Effect.Effect<void, FsError, ChildProcessSpawner>;
 	/** The overlay to edit in place at `context/harness/`; the session's result `tree`. */
 	harness?: Tree;
 	/** Strings that must not appear anywhere in the workspace. */
 	markers: string[];
 	/** Problems with the edited overlay. The session gets them back once to fix them; if they remain, the starting overlay is kept. */
-	check?: (tree: Tree, notes: string) => Effect.Effect<string[], never, ChildProcessSpawner>;
+	check?: (tree: Tree, notes: string) => Effect.Effect<string[], FsError, ChildProcessSpawner>;
 	/** Workspace-relative files to read back after the session (missing files are left out). */
 	outputs?: string[];
 }
@@ -65,12 +65,12 @@ export interface Deps {
 	timeoutSec: number;
 	piCommand?: readonly string[];
 	/** Point the session's models.json at the limiter. */
-	route: (runId: string) => (dir: string) => void;
+	route: (runId: string) => (dir: string) => Effect.Effect<void, FsError>;
 	/** Limits the improver's pi processes. */
 	slot: Semaphore.Semaphore;
 	log: (line: string) => void;
 	/** Called once per session that actually ran (not for cached results). */
-	ran: (spec: Spec, outcome: Outcome) => void;
+	ran: (spec: Spec, outcome: Outcome) => Effect.Effect<void, FsError>;
 }
 
 const FLAGS = ["-na", "-nc", "--no-mcp", "-ne", "-ns", "-np"];
@@ -130,27 +130,28 @@ function findLeak(root: string, markers: string[]): LeakDetected | null {
 
 /** Run improver sessions for one job. A session whose result is cached is not run again. */
 export function make(d: Deps) {
-	const run = (spec: Spec): Effect.Effect<Outcome, LeakDetected, ChildProcessSpawner> => {
+	const run = (spec: Spec): Effect.Effect<Outcome, LeakDetected | FsError, ChildProcessSpawner> => {
+		const resPath = join(d.jobDir, spec.record, "result.json");
+		return Effect.flatMap(readJsonAs(Schema.NullOr(Outcome), resPath, null), (cached) => (cached ? Effect.succeed(cached) : session(spec, resPath)));
+	};
+	const session = (spec: Spec, resPath: string): Effect.Effect<Outcome, LeakDetected | FsError, ChildProcessSpawner> => {
 		const od = join(d.jobDir, spec.record);
-		const resPath = join(od, "result.json");
-		const cached = readJsonAs(Schema.NullOr(Outcome), resPath, null);
-		if (cached) return Effect.succeed(cached);
 		const wd = join(d.jobDir, "scratch", spec.record);
 		const ws = join(wd, "ws");
 		const ctx = join(ws, "context");
 		const start = spec.harness ?? {};
 		return Effect.gen(function* () {
-			rmrf(wd);
-			writeTree(spec.context, ctx);
+			yield* rmrf(wd);
+			yield* writeTree(spec.context, ctx);
 			if (spec.source) yield* spec.source(join(ctx, "source"));
 			if (spec.harness) {
-				mkdirp(join(ctx, "harness"));
-				writeTree(start, join(ctx, "harness"));
+				yield* mkdirp(join(ctx, "harness"));
+				yield* writeTree(start, join(ctx, "harness"));
 			}
-			const leak = findLeak(ws, spec.markers);
+			const leak = yield* fsTry(() => findLeak(ws, spec.markers));
 			if (leak) return yield* leak;
-			makeEditorAgent(join(wd, "agent"), d.agentDir, d.model, d.route(spec.runId));
-			mkdirp(od);
+			yield* makeEditorAgent(join(wd, "agent"), d.agentDir, d.model, d.route(spec.runId));
+			yield* mkdirp(od);
 			const go = (prompt: string, n: number) =>
 				runPi({
 					agentDir: join(wd, "agent"),
@@ -167,7 +168,7 @@ export function make(d: Deps) {
 			let cost = r.cost;
 			let notes = notesOf(r.final);
 			let transcript = r.trajectory;
-			let tree = readTree(join(ctx, "harness"));
+			let tree = yield* readTree(join(ctx, "harness"));
 			const attempts: string[][] = [];
 			let fellBack = false;
 			if (spec.check) {
@@ -180,7 +181,7 @@ export function make(d: Deps) {
 					cost += r.cost;
 					notes = notesOf(r.final);
 					transcript += `\n\n[RETRY]\n${r.trajectory}`;
-					tree = readTree(join(ctx, "harness"));
+					tree = yield* readTree(join(ctx, "harness"));
 					errs = yield* spec.check(tree, notes);
 					attempts.push(errs);
 				}
@@ -192,15 +193,17 @@ export function make(d: Deps) {
 				}
 			}
 			const outputs: Record<string, string> = {};
-			for (const rel of spec.outputs ?? []) if (existsSync(join(ws, rel))) outputs[rel] = readFileSync(join(ws, rel), "utf8");
+			yield* fsTry(() => {
+				for (const rel of spec.outputs ?? []) if (existsSync(join(ws, rel))) outputs[rel] = readFileSync(join(ws, rel), "utf8");
+			});
 			const outcome: Outcome = { tree: spec.harness ? tree : {}, notes, outputs, cost, validator: attempts, fellBack };
-			writeText(join(od, "trajectory.md"), transcript);
-			writeJson(resPath, outcome);
-			d.ran(spec, outcome);
+			yield* writeText(join(od, "trajectory.md"), transcript);
+			yield* writeJson(resPath, outcome);
+			yield* d.ran(spec, outcome);
 			d.log(`${spec.label}: done ($${cost.toFixed(4)})`);
 			return outcome;
 		}).pipe(
-			Effect.ensuring(Effect.sync(() => rmrf(wd))),
+			Effect.ensuring(Effect.orDie(rmrf(wd))),
 			d.slot.withPermit,
 		);
 	};
