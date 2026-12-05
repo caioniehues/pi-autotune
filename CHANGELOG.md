@@ -19,6 +19,9 @@
 - With `--verify`, the number of runs that `/learn` shows when it starts is now a true
   maximum. Before, it left out the library test when the library was empty at the start,
   although the job's own tasks can add the entries that the test needs.
+- A `models.json` or `settings.json` in your pi config that is not valid now stops `/learn`
+  when it starts, and the message names the file. Before, the job failed later with a bare
+  JSON error.
 - `/learn undo`, `/learn stop`, `/learn help` and `/learn model` run with one Enter. Before,
   the first Enter only accepted the completion menu.
 
