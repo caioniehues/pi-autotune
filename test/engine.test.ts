@@ -53,7 +53,7 @@ async function newJob(id: string, state?: Paths) {
 	return { job, close, paths, log, stages };
 }
 
-test("library units: containment, provenance, domain, retirement", () => {
+test("library units: containment, provenance, domain, reuse assessment, update and retirement", () => {
 	assert.equal(containment("keep\nRun the program before saying done.\n", "keep\n", "Run the program before saying done.\n"), 1);
 	assert.equal(containment("A brand new and different line here.\n", "", "Run the program before saying done.\n"), 0);
 	assert.equal(domainOf("## Domain\nPython CLI tools\n"), "python-cli-tools");
@@ -61,15 +61,35 @@ test("library units: containment, provenance, domain, retirement", () => {
 	assert.equal(retiredReason("## Status\nretired: contradicted by t9\n"), "contradicted by t9");
 	assert.equal(retiredReason("## Status\nactive\n"), null);
 	const lib = new Library(tmp());
-	lib.add("e1", { "skills/a/SKILL.md": "---\nname: a\n---\nRun the program on a real input first.\n" }, "## Domain\nx\n\n## Situation\ns\n\n## Lessons\n1. l\n", [], "j", "t");
+	const exp = "## Domain\nx\n\n## Situation\ns\n\n## Lessons\n1. l\n";
+	const added = lib.update({ job: "j", task: "e1", used: [], rewrites: {}, experience: exp, adopted: { "skills/a/SKILL.md": "---\nname: a\n---\nRun the program on a real input first.\n" }, names: [] });
+	assert.deepEqual(added, { revised: [], retired: [], added: true });
+	assert.deepEqual(lib.update({ job: "j", task: "e2", used: [], rewrites: {}, experience: null, adopted: {}, names: [] }).added, false, "no experience, no entry");
+	assert.deepEqual(lib.entries(), ["e1"]);
 	// Same skill copied under a new name still counts as taken from the entry.
-	const p = provenance({ "skills/b/SKILL.md": "---\nname: b\n---\nRun the program on a real input first.\n" }, {}, lib);
-	assert.equal(p.e1, 1);
+	const copied = { "skills/b/SKILL.md": "---\nname: b\n---\nRun the program on a real input first.\n" };
+	assert.equal(provenance(copied, {}, lib).e1, 1);
 	assert.deepEqual(lib.cited("reused e1 -> skill"), ["e1"]);
 	assert.deepEqual(lib.cited("reused e10 -> skill"), []);
-	lib.retire("e1", "superseded");
+	const reuse = lib.assessReuse({ task: "t2", base: {}, candidates: [copied], adopted: copied, editorNotes: ["reused e1 -> skill"], composeNotes: "kept -> skill" });
+	assert.deepEqual(reuse.used, [{ entry: "e1", cited: true, containment: 1, kept: true }]);
+	assert.deepEqual(reuse.provenance, { e1: 1 });
+	assert.deepEqual(lib.assessReuse({ task: "t3", base: {}, candidates: [copied], adopted: {}, editorNotes: [], composeNotes: "" }).used, [{ entry: "e1", cited: false, containment: 1, kept: false }], "material that did not reach the adopted harness was not kept");
+	assert.deepEqual(lib.assessReuse({ task: "e1", base: {}, candidates: [copied], adopted: copied, editorNotes: ["e1"], composeNotes: "" }).used, [], "a task never assesses its own entry");
+	// Rewrites that wipe the entry, leave it unchanged, or drop its lessons are ignored.
+	const ignored = lib.update({ job: "j", task: "t2", used: reuse.used, rewrites: { e1: "" }, experience: null, adopted: {}, names: [] });
+	assert.deepEqual(ignored.revised, []);
+	assert.deepEqual(lib.update({ job: "j", task: "t2", used: [], rewrites: { e1: exp }, experience: null, adopted: {}, names: [] }).revised, []);
+	assert.deepEqual(lib.update({ job: "j", task: "t2", used: [], rewrites: { e1: "just a note" }, experience: null, adopted: {}, names: [] }).revised, []);
+	assert.equal(lib.stats("e1").uses.length, 1, "each use is recorded");
+	const revised = lib.update({ job: "j", task: "t2", used: [], rewrites: { e1: `${exp}\n## History\n- t2 confirmed it\n` }, experience: null, adopted: {}, names: [] });
+	assert.deepEqual(revised, { revised: ["e1"], retired: [], added: false });
+	assert.ok(existsSync(join(lib.dir, "e1", "EXPERIENCE.v1.md")), "the old text is kept");
+	const retired = lib.update({ job: "j", task: "t3", used: [], rewrites: { e1: `${exp}\n## Status\nretired: superseded\n` }, experience: null, adopted: {}, names: [] });
+	assert.deepEqual(retired, { revised: ["e1"], retired: ["e1"], added: false });
 	assert.deepEqual(lib.entries(), []);
 	assert.ok(existsSync(join(lib.dir, "_archive", "e1", "EXPERIENCE.md")), "retired entries are archived, not deleted");
+	assert.equal(lib.stats("_archive/e1").retiredReason, "superseded");
 });
 
 test("harnessing-level recursion end to end: discover, store, reuse, revise, retire, ablate", async () => {

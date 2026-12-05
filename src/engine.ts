@@ -8,7 +8,7 @@ import { configHash, conflicts, makeProbeAgent, type Route, routeModels, snapsho
 import type { Config, Paths } from "./config.ts";
 import { leakHits } from "./events.ts";
 import * as Improver from "./improver.ts";
-import { Library, provenance, retiredReason } from "./library.ts";
+import { Library, type UsedEntry } from "./library.ts";
 import { type PiResult, runPi } from "./pi.ts";
 import type { Limiter } from "./proxy.ts";
 import { type RunMeta, Runs } from "./runs.ts";
@@ -27,13 +27,6 @@ interface Candidate {
 	id: string;
 	r: Improver.Outcome;
 	probe: string;
-}
-
-export interface UsedEntry {
-	entry: string;
-	cited: boolean;
-	containment: number;
-	kept: boolean;
 }
 
 export interface TaskSummary {
@@ -60,9 +53,6 @@ export interface TrainOpts {
 	/** Label prefix that keeps an ablation arm's runs and edits apart. */
 	arm?: string;
 }
-
-/** A library entry counts as reused when at least this share of a candidate came from it. */
-export const REUSE_MIN = 0.2;
 
 /** The steps of one /learn, in order, for progress display. */
 export const STAGES = ["reference", "propose", "probe", "compose", "check", "reflect", "merge", "verify"] as const;
@@ -370,25 +360,15 @@ export class Job {
 			const adopted = comp.tree; // k = 1: the composed harness is adopted directly
 			writeJson(join(this.dir, scope, "adopted.json"), adopted);
 
-			// How the library took part: cited by name, material reused (provenance), and whether
-			// that material survived probe + compose into the adopted harness.
-			const entries = (lib?.entries() ?? []).filter((x) => x !== task.id);
-			const provAdopted = lib && !treesEqual(adopted, H) ? provenance(adopted, H, lib, entries) : {};
-			const provCands = cands.map((c) => (lib ? provenance(c.r.tree, H, lib, entries) : {}));
-			const cited = lib ? lib.cited([inv.notes, dom.notes, comp.notes].join("\n")) : [];
-			const keptLines = comp.notes.split("\n").filter((l) => /^[\s>*`-]*(kept|revised)\b/i.test(l)).join("\n");
-			const citedKept = lib ? lib.cited(keptLines) : [];
-			const used: UsedEntry[] = entries
-				.map((e) => {
-					const containment = Math.max(0, ...provCands.map((pc) => pc[e] ?? 0));
-					return { entry: e, cited: cited.includes(e), containment, kept: !treesEqual(adopted, H) && ((provAdopted[e] ?? 0) >= REUSE_MIN || citedKept.includes(e)) };
-				})
-				.filter((u) => u.cited || u.containment >= REUSE_MIN);
-			const summary: TaskSummary = { ...base, adoptedChanged: !treesEqual(adopted, H), adopted, notes, provenance: provAdopted, used };
+			const reuse = lib
+				? lib.assessReuse({ task: task.id, base: H, candidates: cands.map((c) => c.r.tree), adopted, editorNotes: [inv.notes, dom.notes], composeNotes: comp.notes })
+				: { used: [], provenance: {} };
+			const used = reuse.used;
+			const summary: TaskSummary = { ...base, adoptedChanged: !treesEqual(adopted, H), adopted, notes, provenance: reuse.provenance, used };
 			if (!opts.write) return summary; // frozen library: no reflection, no update
 
-			const reuse = cands.find((c) => treesEqual(c.r.tree, adopted));
-			const finalLabel = treesEqual(adopted, H) ? "ref1" : reuse ? reuse.probe : `${arm}final1`;
+			const same = cands.find((c) => treesEqual(c.r.tree, adopted));
+			const finalLabel = treesEqual(adopted, H) ? "ref1" : same ? same.probe : `${arm}final1`;
 			if (finalLabel === `${arm}final1`) {
 				st("check", "running the merged fix once, to see it work as a whole");
 				yield* this.execute(task, adopted, finalLabel);
@@ -396,23 +376,10 @@ export class Job {
 			st("reflect", used.length ? `writing down lessons; re-checking ${used.length} reused entr${used.length === 1 ? "y" : "ies"}` : "writing down the lessons the runs support");
 			const refl = yield* this.reflect(task, cands, comp.notes, adopted, finalLabel, lib, used);
 			if (lib) {
-				const at = new Date().toISOString();
-				for (const u of used) lib.recordUse(u.entry, { job: this.id, task: task.id, at, cited: u.cited, containment: u.containment, kept: u.kept });
-				for (const [e, text] of Object.entries(refl.revisions)) {
-					const why = retiredReason(text);
-					lib.revise(e, text, this.id, task.id, why ? `retired: ${why}` : "revised with this task's evidence");
-					summary.revised.push(e);
-					if (why) {
-						lib.retire(e, why);
-						summary.retired.push(e);
-					}
-				}
-				if (refl.experience) {
-					lib.add(task.id, adopted, refl.experience, names, this.id, task.id);
-					summary.library = true;
-				}
-				lib.writeIndex();
-				this.ledger({ stage: "library", task: task.id, used: used.map((u) => u.entry), revised: summary.revised, retired: summary.retired, added: summary.library });
+				const u = lib.update({ job: this.id, task: task.id, used, rewrites: refl.rewrites, experience: refl.experience, adopted, names });
+				Object.assign(summary, { revised: u.revised, retired: u.retired, library: u.added });
+				this.ledger({ stage: "library", task: task.id, used: used.map((x) => x.entry), revised: u.revised, retired: u.retired, added: u.added });
+				this.d.log(`[${task.id}] library: ${u.added ? "new entry" : "no new entry"}${u.revised.length ? `, revised ${u.revised.length}` : ""}${u.retired.length ? `, retired ${u.retired.length}` : ""}`);
 			}
 			return summary;
 		});
@@ -426,7 +393,7 @@ export class Job {
 		finalLabel: string,
 		lib: Library | null,
 		used: UsedEntry[],
-	): Effect.Effect<{ experience: string | null; revisions: Record<string, string> }, Improver.LeakDetected, ChildProcessSpawner> {
+	): Effect.Effect<{ experience: string | null; rewrites: Record<string, string> }, Improver.LeakDetected, ChildProcessSpawner> {
 		const H = this.d.owned;
 		const ref = this.runs.view(task.id, "ref1");
 		const fin = this.runs.view(task.id, finalLabel);
@@ -443,12 +410,10 @@ export class Job {
 			"adopted/deliverable.diff": fin.deliverable,
 		};
 		// Entries this task reused: editable copies the reflector may revise or retire.
-		const before: Record<string, string> = {};
 		const usedFiles: Tree = {};
 		for (const u of used) {
-			before[u.entry] = lib!.experience(u.entry);
 			Object.assign(usedFiles, under(`${u.entry}/harness`, lib!.harness(u.entry)), {
-				[`${u.entry}/EXPERIENCE.md`]: before[u.entry],
+				[`${u.entry}/EXPERIENCE.md`]: lib!.experience(u.entry),
 				[`${u.entry}/this_task_use.json`]: `${JSON.stringify(
 					{
 						cited_by_an_editor: u.cited,
@@ -461,7 +426,7 @@ export class Job {
 				)}\n`,
 			});
 		}
-		const revisionPath = (e: string) => `context/library_used/${e}/EXPERIENCE.md`;
+		const rewritePath = (e: string) => `context/library_used/${e}/EXPERIENCE.md`;
 		return this.sessions
 			.run({
 				record: join("tasks", task.id, "edits", "reflect"),
@@ -470,20 +435,14 @@ export class Job {
 				prompt: prompt("reflect"),
 				context: { ...under("record", record), "library/INDEX.md": lib ? lib.indexText([task.id]) : EMPTY_INDEX, ...under("library_used", usedFiles) },
 				markers: task.hiddenMarkers,
-				outputs: ["EXPERIENCE.md", ...used.map((u) => revisionPath(u.entry))],
+				outputs: ["EXPERIENCE.md", ...used.map((u) => rewritePath(u.entry))],
 			})
 			.pipe(
 				Effect.map((o) => {
 					const written = o.outputs["EXPERIENCE.md"];
-					const experience = written?.trim() ? written : null;
-					const revisions: Record<string, string> = {};
-					for (const u of used) {
-						const text = o.outputs[revisionPath(u.entry)] ?? "";
-						// A revision must still be an experience note (or a retirement), not a wipe.
-						if (text.trim() && text !== before[u.entry] && (/^##\s*Lessons/im.test(text) || retiredReason(text))) revisions[u.entry] = text;
-					}
-					this.d.log(`[${task.id}] reflector: ${experience ? "new entry" : "no new entry"}${Object.keys(revisions).length ? `, revised ${Object.keys(revisions).length}` : ""}`);
-					return { experience, revisions };
+					const rewrites: Record<string, string> = {};
+					for (const u of used) if (o.outputs[rewritePath(u.entry)] !== undefined) rewrites[u.entry] = o.outputs[rewritePath(u.entry)];
+					return { experience: written?.trim() ? written : null, rewrites };
 				}),
 			);
 	}

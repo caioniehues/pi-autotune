@@ -1,6 +1,6 @@
 import { cpSync, existsSync, readdirSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
-import { readTree, type Tree, under, writeTree } from "./tree.ts";
+import { readTree, type Tree, treesEqual, under, writeTree } from "./tree.ts";
 import { Schema } from "effect";
 import { escapeRe, mkdirp, readJsonAs, rmrf, writeJson, writeText } from "./util.ts";
 
@@ -46,6 +46,28 @@ export interface EntryStats {
 	revisions: Array<{ job: string; task: string; at: string; summary: string }>;
 	status: "active" | "retired";
 	retiredReason?: string;
+}
+
+/** A library entry counts as reused when at least this share of a candidate came from it. */
+export const REUSE_MIN = 0.2;
+
+/** How one task used one library entry. */
+export interface UsedEntry {
+	entry: string;
+	/** An editor or the composer named the entry in its notes. */
+	cited: boolean;
+	/** Largest share of a candidate's new lines taken from the entry. */
+	containment: number;
+	/** The entry's material is still in the adopted harness after probe and compose. */
+	kept: boolean;
+}
+
+/** What the library update did. */
+export interface UpdateResult {
+	revised: string[];
+	retired: string[];
+	/** The task's own entry was added (or replaced). */
+	added: boolean;
 }
 
 const UseFile = Schema.Struct({ job: Schema.String, task: Schema.String, at: Schema.String, cited: Schema.Boolean, containment: Schema.Number, kept: Schema.Boolean });
@@ -128,7 +150,7 @@ export class Library {
 		writeJson(join(this.dir, e, "stats.json"), s);
 	}
 
-	add(e: string, harness: Tree, experience: string, names: string[], job: string, task: string): void {
+	private add(e: string, harness: Tree, experience: string, names: string[], job: string, task: string): void {
 		const d = join(this.dir, e);
 		// Re-learning the same task replaces its entry but keeps the entry's track record.
 		const prior = existsSync(join(d, "EXPERIENCE.md")) ? this.stats(e) : null;
@@ -149,14 +171,14 @@ export class Library {
 		this.writeIndex();
 	}
 
-	recordUse(e: string, use: Use): void {
+	private recordUse(e: string, use: Use): void {
 		const s = this.stats(e);
 		s.uses.push(use);
 		this.saveStats(e, s);
 	}
 
 	/** Replace an entry's EXPERIENCE.md with the reflector's revision; the old one is kept. */
-	revise(e: string, experience: string, job: string, task: string, summary: string): void {
+	private revise(e: string, experience: string, job: string, task: string, summary: string): void {
 		const s = this.stats(e);
 		const n = s.revisions.length + 1;
 		cpSync(join(this.dir, e, "EXPERIENCE.md"), join(this.dir, e, `EXPERIENCE.v${n}.md`));
@@ -167,7 +189,7 @@ export class Library {
 	}
 
 	/** Retired entries leave the index and every model's context; nothing is deleted. */
-	retire(e: string, reason: string): void {
+	private retire(e: string, reason: string): void {
 		const s = this.stats(e);
 		s.status = "retired";
 		s.retiredReason = reason;
@@ -175,6 +197,56 @@ export class Library {
 		mkdirp(join(this.dir, ARCHIVE));
 		rmrf(join(this.dir, ARCHIVE, e));
 		renameSync(join(this.dir, e), join(this.dir, ARCHIVE, e));
+	}
+
+	/**
+	 * How a task used the entries it could see (all but its own): cited by name in the notes,
+	 * material taken into a candidate (provenance), and whether that material survived probe
+	 * and compose into the adopted harness. Also returns the adopted harness's provenance.
+	 */
+	assessReuse(o: { task: string; base: Tree; candidates: Tree[]; adopted: Tree; editorNotes: string[]; composeNotes: string }): { used: UsedEntry[]; provenance: Record<string, number> } {
+		const changed = !treesEqual(o.adopted, o.base);
+		const entries = this.entries().filter((x) => x !== o.task);
+		const provAdopted = changed ? provenance(o.adopted, o.base, this, entries) : {};
+		const provCands = o.candidates.map((c) => provenance(c, o.base, this, entries));
+		const cited = this.cited([...o.editorNotes, o.composeNotes].join("\n"));
+		const keptLines = o.composeNotes.split("\n").filter((l) => /^[\s>*`-]*(kept|revised)\b/i.test(l)).join("\n");
+		const citedKept = this.cited(keptLines);
+		const used = entries
+			.map((e) => {
+				const containment = Math.max(0, ...provCands.map((pc) => pc[e] ?? 0));
+				return { entry: e, cited: cited.includes(e), containment, kept: changed && ((provAdopted[e] ?? 0) >= REUSE_MIN || citedKept.includes(e)) };
+			})
+			.filter((u) => u.cited || u.containment >= REUSE_MIN);
+		return { used, provenance: provAdopted };
+	}
+
+	/**
+	 * R_{t+1} = Update(R_t, H*_t, D_t) after one task: record each use, apply the reflector's
+	 * rewrites of the entries the task used, and add the task's own entry when the reflector
+	 * wrote an experience. A rewrite counts only when it changes the entry and is still an
+	 * experience note (a "## Lessons" section) or a retirement ("## Status" retired), not a wipe.
+	 */
+	update(o: { job: string; task: string; used: UsedEntry[]; rewrites: Record<string, string>; experience: string | null; adopted: Tree; names: string[] }): UpdateResult {
+		const at = new Date().toISOString();
+		for (const u of o.used) this.recordUse(u.entry, { job: o.job, task: o.task, at, cited: u.cited, containment: u.containment, kept: u.kept });
+		const result: UpdateResult = { revised: [], retired: [], added: false };
+		for (const [e, text] of Object.entries(o.rewrites)) {
+			const why = retiredReason(text);
+			if (!text.trim() || text === this.experience(e) || !(/^##\s*Lessons/im.test(text) || why)) continue;
+			this.revise(e, text, o.job, o.task, why ? `retired: ${why}` : "revised with this task's evidence");
+			result.revised.push(e);
+			if (why) {
+				this.retire(e, why);
+				result.retired.push(e);
+			}
+		}
+		if (o.experience) {
+			this.add(o.task, o.adopted, o.experience, o.names, o.job, o.task);
+			result.added = true;
+		}
+		this.writeIndex();
+		return result;
 	}
 
 	/** One line per active entry, grouped by domain, with its reuse history. */
