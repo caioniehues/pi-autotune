@@ -52,21 +52,21 @@ export interface Task {
  */
 export const loadFolderTasks = (paths: string[]): Effect.Effect<Task[], TaskFolderInvalid | FsError> =>
 	Effect.gen(function* () {
-		const dirs = yield* fsTry(() => {
-			const out: string[] = [];
-			for (const p0 of paths) {
-				const p = resolve(p0);
-				if (!existsSync(p)) return `no such task folder: ${p0}`;
-				if (existsSync(join(p, "task.md"))) out.push(p);
-				else
-					for (const name of readdirSync(p).sort()) {
-						const d = join(p, name);
-						if (statSync(d).isDirectory() && existsSync(join(d, "task.md"))) out.push(d);
-					}
-			}
-			return out;
-		});
-		if (typeof dirs === "string") return yield* new TaskFolderInvalid({ reason: dirs });
+		const dirs: string[] = [];
+		for (const p0 of paths) {
+			const p = resolve(p0);
+			if (!(yield* exists(p))) return yield* new TaskFolderInvalid({ reason: `no such task folder: ${p0}` });
+			if (yield* exists(join(p, "task.md"))) dirs.push(p);
+			else
+				dirs.push(
+					...(yield* fsTry(() =>
+						readdirSync(p)
+							.sort()
+							.map((name) => join(p, name))
+							.filter((d) => statSync(d).isDirectory() && existsSync(join(d, "task.md"))),
+					)),
+				);
+		}
 		if (!dirs.length) return yield* new TaskFolderInvalid({ reason: `no task folders (with task.md) under: ${paths.join(", ")}` });
 		const out: Task[] = [];
 		for (const d of dirs) out.push(yield* folderTask(d));
