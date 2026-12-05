@@ -1,7 +1,7 @@
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { join } from "node:path";
 import { Cause, Effect, Exit, Fiber, ManagedRuntime } from "effect";
-import { type Args, parseArgs, USAGE } from "./args.ts";
+import { type Args, completeArgs, parseArgs, USAGE } from "./args.ts";
 import { loadConfig, paths, saveConfig } from "./config.ts";
 import { STAGES } from "./engine.ts";
 import { install, undo } from "./install.ts";
@@ -121,7 +121,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerCommand("learn", {
 		description: "Learn from this session in the background and propose a better pi harness (asks before applying)",
 		getArgumentCompletions: (prefix) => {
-			const items = ["undo", "stop", "model", "help", "--verify"].filter((x) => x.startsWith(prefix));
+			const items = completeArgs(prefix);
 			return items.length ? items.map((v) => ({ value: v, label: v })) : null;
 		},
 		handler: async (raw, ctx) => {

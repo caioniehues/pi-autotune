@@ -5,6 +5,14 @@ export const USAGE = `/learn                       learn from this session in th
 /learn <task-folder>...      learn from task folders instead (task.md + workspace/)
 /learn ... --verify <dir>    also measure the result on held-out task folders with checks`;
 
+/**
+ * Completions for the word after `/learn`. A word already typed in full gets none: pi's editor
+ * applies a shown completion on Enter instead of sending the line.
+ */
+export function completeArgs(prefix: string): string[] {
+	return ["undo", "stop", "model", "help", "--verify"].filter((x) => x.startsWith(prefix) && x !== prefix);
+}
+
 export interface Args {
 	sub?: "undo" | "stop" | "help" | "model";
 	folders: string[];

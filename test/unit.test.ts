@@ -9,7 +9,7 @@ import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { Effect, Fiber, type Scope } from "effect";
 import { applyOverlay, BEGIN, conflicts, END, routeModels, stripOwned } from "../src/agentdir.ts";
-import { parseArgs } from "../src/args.ts";
+import { completeArgs, parseArgs } from "../src/args.ts";
 import { renderProgress } from "../src/widget.ts";
 import { rankModels, renderPicker } from "../src/picker.ts";
 import { visibleWidth } from "@earendil-works/pi-tui";
@@ -699,4 +699,10 @@ test("tests make temp folders only through test/tmp.ts, which removes them", () 
 	const direct = /\bmkdte[m]p(Sync)?\(|\btmpdi[r]\(\)/;
 	const offenders = readdirSync(dir).filter((f) => /\.(ts|mjs)$/.test(f) && f !== "tmp.ts" && direct.test(readFileSync(join(dir, f), "utf8")));
 	assert.deepEqual(offenders, [], "use tempDirs() from test/tmp.ts: folders made directly in the temp dir are never removed");
+});
+
+test("/learn completions: none for a word typed in full, so Enter sends the line", () => {
+	assert.deepEqual(completeArgs(""), ["undo", "stop", "model", "help", "--verify"]);
+	assert.deepEqual(completeArgs("un"), ["undo"]);
+	for (const w of ["undo", "stop", "model", "help", "--verify"]) assert.deepEqual(completeArgs(w), [], w);
 });

@@ -16,6 +16,8 @@
   skipped files of 5 MB or more.
 - `/learn undo` also removes the empty folders that the apply created (for example
   `skills/`).
+- `/learn undo`, `/learn stop`, `/learn help` and `/learn model` run with one Enter. Before,
+  the first Enter only accepted the completion menu.
 
 ## [0.1.0] - 2026-11-19
 
