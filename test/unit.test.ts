@@ -408,6 +408,32 @@ const sessionFile = (dir: string, cwd: string, started: string, msgs: object[]) 
 const user = (t: string) => ({ role: "user", content: [{ type: "text", text: t }] });
 const asst = (provider: string, model: string, content: object[]) => ({ role: "assistant", provider, model, content });
 
+test("readSession follows the active branch; edits from a branch left with /tree still count", () => {
+	const d = tmp();
+	const f = join(d, "s.jsonl");
+	const line = (id: string, parentId: string | null, message: object) => JSON.stringify({ type: "message", id, parentId, message });
+	writeFileSync(
+		f,
+		[
+			JSON.stringify({ type: "session", version: 3, id: "01bb-branched", timestamp: "2026-01-01T00:00:00.000Z", cwd: "/x/proj" }),
+			line("u1", null, user("write a.py")),
+			line("a1", "u1", asst("vllm", "q", [{ type: "toolCall", name: "write", arguments: { path: "a.py", content: "x" } }])),
+			line("u2", "a1", user("try the abandoned idea")),
+			line("a2", "u2", asst("other", "m", [{ type: "toolCall", name: "edit", arguments: { path: "a.py", edits: [{ oldText: "x", newText: "z" }] } }])),
+			line("a3", "a2", asst("other", "m", [{ type: "text", text: "abandoned reply" }])),
+			JSON.stringify({ type: "branch_summary", id: "b1", parentId: "a1", fromId: "a3", summary: "tried z" }),
+			line("u3", "b1", user("the real follow-up")),
+			line("a4", "u3", asst("vllm", "q", [{ type: "text", text: "done" }])),
+		].join("\n"),
+	);
+	const r = readSession(f);
+	assert.deepEqual(r.prompts, ["write a.py", "the real follow-up"]);
+	assert.equal(r.model, "vllm/q", "turns on the abandoned branch do not count");
+	assert.ok(!r.trajectory.includes("abandoned") && r.trajectory.includes("the real follow-up"), r.trajectory);
+	assert.deepEqual(r.writes, ["a.py"]);
+	assert.deepEqual(r.edits, [{ path: "a.py", edits: [{ oldText: "x", newText: "z" }] }], "the abandoned edit changed the file, so the start state must undo it");
+});
+
 test("readSession: prompts in order, main model, edits and writes", () => {
 	const d = tmp();
 	const f = sessionFile(d, "/x/proj", "2026-01-01T00:00:00.000Z", [

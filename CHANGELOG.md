@@ -9,6 +9,9 @@
   same name) is refused before anything is written, and the message names the files.
   Before, the apply stopped halfway. Editors now also get this check, so such a change is
   not proposed.
+- After `/tree`, `/learn` learns from the conversation on the active branch only. Edits made
+  on a branch you left are still undone when the folder's starting state is rebuilt,
+  because they changed the files.
 
 ## [0.1.0] - 2026-11-19
 

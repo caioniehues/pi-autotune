@@ -159,11 +159,14 @@ export interface SessionRecord {
 	file: string;
 	cwd: string;
 	started: string;
+	/** The user's requests on the active branch. */
 	prompts: string[];
-	/** provider/model that produced most of the assistant turns */
+	/** provider/model that produced most of the assistant turns on the active branch */
 	model: string | null;
+	/** Edits and writes on every branch, in file order: leaving a branch with /tree does not undo them. */
 	edits: EditCall[];
 	writes: string[];
+	/** The active branch's transcript. */
 	trajectory: string;
 }
 
@@ -171,6 +174,7 @@ export interface SessionRecord {
 const Entry = Schema.Struct({
 	type: Schema.optionalKey(Schema.String),
 	id: Schema.optionalKey(Schema.String),
+	parentId: Schema.optionalKey(Schema.NullOr(Schema.String)),
 	cwd: Schema.optionalKey(Schema.String),
 	timestamp: Schema.optionalKey(Schema.String),
 	message: Schema.optionalKey(Message),
@@ -189,10 +193,25 @@ const decodeEditItem = Schema.decodeUnknownOption(EditItem);
 const decodeEditArgs = Schema.decodeUnknownOption(EditArgs);
 const decodeWriteArgs = Schema.decodeUnknownOption(WriteArgs);
 
+/**
+ * The entries of the active branch, as pi loads a session: from the last entry back to the
+ * root along `parentId`. Entries without ids (an older format) are all one branch.
+ */
+function activeBranch<E extends { type?: string; id?: string; parentId?: string | null }>(entries: readonly E[]): Set<E> {
+	const tree = entries.filter((e) => e.type !== "session");
+	const leaf = tree.at(-1);
+	if (!leaf?.id) return new Set(tree);
+	const byId = new Map(tree.filter((e) => e.id).map((e) => [e.id, e]));
+	const path = new Set<E>();
+	for (let e: E | undefined = leaf; e && !path.has(e); e = e.parentId ? byId.get(e.parentId) : undefined) path.add(e);
+	return path;
+}
+
 /** Read a pi session file: the user's requests, the model used, the edits made, the transcript. */
 export function readSession(file: string): SessionRecord {
 	const entries = decodeJsonLines(Entry, readFileSync(file, "utf8"));
 	const head = entries.find((e) => e.type === "session") ?? {};
+	const active = activeBranch(entries);
 	const prompts: string[] = [];
 	const models = new Map<string, number>();
 	const edits: EditCall[] = [];
@@ -201,8 +220,9 @@ export function readSession(file: string): SessionRecord {
 	for (const e of entries) {
 		if (e.type !== "message" || !e.message) continue;
 		const m = e.message;
-		asEvents.push(JSON.stringify({ type: "message_end", message: m }));
-		if (m.role === "user") {
+		const onBranch = active.has(e);
+		if (onBranch) asEvents.push(JSON.stringify({ type: "message_end", message: m }));
+		if (m.role === "user" && onBranch) {
 			const text = blocks(m)
 				.filter((b) => b.type === "text")
 				.map((b) => b.text ?? "")
@@ -210,7 +230,7 @@ export function readSession(file: string): SessionRecord {
 				.trim();
 			if (text && !text.startsWith("/")) prompts.push(text);
 		} else if (m.role === "assistant") {
-			if (m.provider && m.model) models.set(`${m.provider}/${m.model}`, (models.get(`${m.provider}/${m.model}`) ?? 0) + 1);
+			if (onBranch && m.provider && m.model) models.set(`${m.provider}/${m.model}`, (models.get(`${m.provider}/${m.model}`) ?? 0) + 1);
 			for (const b of blocks(m)) {
 				if (b.type !== "toolCall") continue;
 				if (b.name === "edit") {
