@@ -18,7 +18,10 @@ export class VerifyTasksChanged extends Schema.TaggedError<VerifyTasksChanged>()
 
 /** Every held-out task still has the fingerprint it had when the job started. */
 const unchanged = (tasks: Task[], frozen: Record<string, string>): Effect.Effect<boolean, FsError> =>
-	Effect.map(Effect.forEach(tasks, (t) => t.fingerprint()), (fps) => fps.every((fp, i) => frozen[tasks[i].id] === fp));
+	Effect.map(
+		Effect.forEach(tasks, (t) => t.fingerprint()),
+		(fps) => fps.every((fp, i) => frozen[tasks[i].id] === fp),
+	);
 
 export interface VerifyRow {
 	task: string;

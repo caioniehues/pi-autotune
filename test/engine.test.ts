@@ -26,7 +26,11 @@ function task(root: string, name: string, text: string): string {
 	writeFileSync(join(d, "task.md"), text);
 	writeFileSync(join(d, "workspace", "README.txt"), "a tiny project\n");
 	// Retrospective grader: passes only when the agent checked its work.
-	writeFileSync(join(d, "check"), '#!/bin/sh\nif [ -f "$1/checked.txt" ]; then echo \'{"passed": 1, "total": 1}\'; else echo \'{"passed": 0, "total": 1}\'; fi\n', { mode: 0o755 });
+	writeFileSync(
+		join(d, "check"),
+		'#!/bin/sh\nif [ -f "$1/checked.txt" ]; then echo \'{"passed": 1, "total": 1}\'; else echo \'{"passed": 0, "total": 1}\'; fi\n',
+		{ mode: 0o755 },
+	);
 	return d;
 }
 
@@ -66,9 +70,23 @@ test("library units: containment, provenance, domain, reuse assessment, update a
 	const exp = "## Domain\nx\n\n## Situation\ns\n\n## Lessons\n1. l\n";
 	const assess = (o: { task: string; base: Tree; candidates: Tree[]; adopted: Tree; editorNotes: string[]; composeNotes: string }) =>
 		sync(lib.assessReuse({ ...o, citations: citations(sync(lib.entries()), o.editorNotes, o.composeNotes) }));
-	const added = sync(lib.update({ job: "j", task: "e1", used: [], rewrites: {}, experience: exp, adopted: { "skills/a/SKILL.md": "---\nname: a\n---\nRun the program on a real input first.\n" }, names: [] }));
+	const added = sync(
+		lib.update({
+			job: "j",
+			task: "e1",
+			used: [],
+			rewrites: {},
+			experience: exp,
+			adopted: { "skills/a/SKILL.md": "---\nname: a\n---\nRun the program on a real input first.\n" },
+			names: [],
+		}),
+	);
 	assert.deepEqual(added, { revised: [], retired: [], added: true });
-	assert.deepEqual(sync(lib.update({ job: "j", task: "e2", used: [], rewrites: {}, experience: null, adopted: {}, names: [] })).added, false, "no experience, no entry");
+	assert.deepEqual(
+		sync(lib.update({ job: "j", task: "e2", used: [], rewrites: {}, experience: null, adopted: {}, names: [] })).added,
+		false,
+		"no experience, no entry",
+	);
 	assert.deepEqual(sync(lib.entries()), ["e1"]);
 	// Same skill copied under a new name still counts as taken from the entry.
 	const copied = { "skills/b/SKILL.md": "---\nname: b\n---\nRun the program on a real input first.\n" };
@@ -78,8 +96,16 @@ test("library units: containment, provenance, domain, reuse assessment, update a
 	const reuse = assess({ task: "t2", base: {}, candidates: [copied], adopted: copied, editorNotes: ["reused e1 -> skill"], composeNotes: "kept -> skill" });
 	assert.deepEqual(reuse.used, [{ entry: "e1", cited: true, containment: 1, kept: true }]);
 	assert.deepEqual(reuse.provenance, { e1: 1 });
-	assert.deepEqual(assess({ task: "t3", base: {}, candidates: [copied], adopted: {}, editorNotes: [], composeNotes: "" }).used, [{ entry: "e1", cited: false, containment: 1, kept: false }], "material that did not reach the adopted harness was not kept");
-	assert.deepEqual(assess({ task: "e1", base: {}, candidates: [copied], adopted: copied, editorNotes: ["e1"], composeNotes: "" }).used, [], "a task never assesses its own entry");
+	assert.deepEqual(
+		assess({ task: "t3", base: {}, candidates: [copied], adopted: {}, editorNotes: [], composeNotes: "" }).used,
+		[{ entry: "e1", cited: false, containment: 1, kept: false }],
+		"material that did not reach the adopted harness was not kept",
+	);
+	assert.deepEqual(
+		assess({ task: "e1", base: {}, candidates: [copied], adopted: copied, editorNotes: ["e1"], composeNotes: "" }).used,
+		[],
+		"a task never assesses its own entry",
+	);
 	// Kept: material from the entry is at least REUSE_MIN of the adopted harness, or the composer kept what it cited.
 	const own = (n: number) => Array.from({ length: n }, (_, i) => `A new line of our own, number ${i}.`);
 	const fifth = { "skills/b/SKILL.md": ["Run the program on a real input first.", ...own(4)].join("\n") };
@@ -94,19 +120,41 @@ test("library units: containment, provenance, domain, reuse assessment, update a
 	assert.deepEqual(kept(mine, "kept -> skill from e1\nkept -> another line"), [true], "kept lines stay separate");
 	assert.deepEqual(kept(mine, "dropped -> e1, not kept"), [false], "only a line that starts with kept or revised counts");
 	assert.deepEqual(kept(mine, "kept -> skill", ["see e1", "more"]), [false], "notes are separate lines when cited");
-	assert.deepEqual(assess({ task: "t4", base: {}, candidates: [mine], adopted: mine, editorNotes: ["e10"], composeNotes: "" }).used, [], "an entry neither cited nor taken from is not used");
+	assert.deepEqual(
+		assess({ task: "t4", base: {}, candidates: [mine], adopted: mine, editorNotes: ["e10"], composeNotes: "" }).used,
+		[],
+		"an entry neither cited nor taken from is not used",
+	);
 	// Rewrites that wipe the entry, leave it unchanged, or drop its lessons are ignored.
 	const ignored = sync(lib.update({ job: "j", task: "t2", used: reuse.used, rewrites: { e1: "" }, experience: null, adopted: {}, names: [] }));
 	assert.deepEqual(ignored.revised, []);
 	assert.deepEqual(sync(lib.update({ job: "j", task: "t2", used: [], rewrites: { e1: exp }, experience: null, adopted: {}, names: [] })).revised, []);
 	assert.deepEqual(sync(lib.update({ job: "j", task: "t2", used: [], rewrites: { e1: "just a note" }, experience: null, adopted: {}, names: [] })).revised, []);
 	assert.equal(sync(lib.stats("e1")).uses.length, 1, "each use is recorded");
-	const revised = sync(lib.update({ job: "j", task: "t2", used: [], rewrites: { e1: `${exp}\n## History\n- t2 confirmed it\n` }, experience: null, adopted: {}, names: [] }));
+	const revised = sync(
+		lib.update({ job: "j", task: "t2", used: [], rewrites: { e1: `${exp}\n## History\n- t2 confirmed it\n` }, experience: null, adopted: {}, names: [] }),
+	);
 	assert.deepEqual(revised, { revised: ["e1"], retired: [], added: false });
 	assert.ok(existsSync(join(lib.dir, "e1", "EXPERIENCE.v1.md")), "the old text is kept");
 	assert.equal(sync(lib.stats("e1")).revisions.at(-1)?.summary, "revised with this task's evidence");
-	assert.deepEqual(sync(lib.update({ job: "j", task: "t2", used: [], rewrites: { e1: "## Domain\nx\n\n##  Lessons\n1. spaced heading\n" }, experience: null, adopted: {}, names: [] })).revised, ["e1"], "a Lessons heading may have extra spaces");
-	const retired = sync(lib.update({ job: "j", task: "t3", used: [], rewrites: { e1: `${exp}\n## Status\nretired: superseded\n` }, experience: null, adopted: {}, names: [] }));
+	assert.deepEqual(
+		sync(
+			lib.update({
+				job: "j",
+				task: "t2",
+				used: [],
+				rewrites: { e1: "## Domain\nx\n\n##  Lessons\n1. spaced heading\n" },
+				experience: null,
+				adopted: {},
+				names: [],
+			}),
+		).revised,
+		["e1"],
+		"a Lessons heading may have extra spaces",
+	);
+	const retired = sync(
+		lib.update({ job: "j", task: "t3", used: [], rewrites: { e1: `${exp}\n## Status\nretired: superseded\n` }, experience: null, adopted: {}, names: [] }),
+	);
 	assert.deepEqual(retired, { revised: ["e1"], retired: ["e1"], added: false });
 	assert.deepEqual(sync(lib.entries()), []);
 	assert.ok(existsSync(join(lib.dir, "_archive", "e1", "EXPERIENCE.md")), "retired entries are archived, not deleted");
@@ -195,7 +243,10 @@ test("an editor whose context names grader material is refused before pi starts"
 	try {
 		const [t] = sync(loadFolderTasks([d]));
 		assert.ok(t.hiddenMarkers.includes("expected.json"));
-		await assert.rejects(go(job.trainTask(t)), (e: { _tag?: string; path?: string }) => e._tag === "LeakDetected" && /edits\/(inv1|dom1)\/ws\/context\//.test(e.path!));
+		await assert.rejects(
+			go(job.trainTask(t)),
+			(e: { _tag?: string; path?: string }) => e._tag === "LeakDetected" && /edits\/(inv1|dom1)\/ws\/context\//.test(e.path!),
+		);
 		const edits = join(job.dir, "tasks", "t-leak", "train", "edits");
 		for (const label of ["inv1", "dom1"]) assert.ok(!existsSync(join(edits, label, "events1.jsonl")), `${label} never ran`);
 		assert.ok(!existsSync(join(job.dir, "scratch", "tasks", "t-leak", "train", "edits", "inv1")), "the workspace is removed");
@@ -318,7 +369,10 @@ test("stopping a job in any stage kills its pi processes, removes its scratch fo
 			assert.ok(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause), `${stage}: the job ends as interrupted`);
 			assert.deepEqual(withToken(token), [], `${stage}: no pi process or child is left`);
 			assert.ok(!existsSync(join(paths.work, "job-stop", "scratch")), `${stage}: scratch folders are removed`);
-			const ledger = readFileSync(join(paths.state, "ledger.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+			const ledger = readFileSync(join(paths.state, "ledger.jsonl"), "utf8")
+				.trim()
+				.split("\n")
+				.map((l) => JSON.parse(l));
 			assert.equal(ledger.at(-1).stage, "job-error", `${stage}: the stop is logged`);
 		} finally {
 			for (const pid of withToken(token)) process.kill(pid, "SIGKILL");

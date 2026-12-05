@@ -43,12 +43,10 @@ export function skillNames(tree: Tree): string[] {
 export function validate(tree: Tree, o: ValidateOpts): string[] {
 	const errs: string[] = [];
 	for (const rel of Object.keys(tree)) {
-		if (!SURFACE.some((r) => r.test(rel)))
-			errs.push(`off-surface path: ${rel} (allowed: APPEND_SYSTEM.md, skills/<name>/..., extensions/<name>.ts)`);
+		if (!SURFACE.some((r) => r.test(rel))) errs.push(`off-surface path: ${rel} (allowed: APPEND_SYSTEM.md, skills/<name>/..., extensions/<name>.ts)`);
 	}
 	const always = tree["APPEND_SYSTEM.md"] ?? "";
-	if (always.length > o.alwaysOnMax)
-		errs.push(`APPEND_SYSTEM.md is ${always.length} chars; cap ${o.alwaysOnMax} (it is sent with every request)`);
+	if (always.length > o.alwaysOnMax) errs.push(`APPEND_SYSTEM.md is ${always.length} chars; cap ${o.alwaysOnMax} (it is sent with every request)`);
 	if (/\{\{|\{[A-Za-z_][A-Za-z0-9_]*\}/.test(always)) errs.push("APPEND_SYSTEM.md contains template braces");
 	if (/pi-autotune:(begin|end)/.test(always)) errs.push("APPEND_SYSTEM.md must not contain pi-autotune markers");
 	for (const m of always.matchAll(PATH_REF))
@@ -137,9 +135,33 @@ export const checkScripts = (tree: Tree): Effect.Effect<string[], FsError, Child
 
 /** Distinctive identifiers (file names, snake_case, camelCase); plain words stay usable. */
 export function distinctiveNames(names: Iterable<string>): Set<string> {
-	const generic = new Set(["README.md", "README", "tests", "docs", "data", "test", "main", "utils", "index.ts", "index.js",
-		"__init__.py", "conftest.py", "setup.py", "package.json", "tsconfig.json", "Makefile", "LICENSE", "SKILL.md",
-		"APPEND_SYSTEM.md", "AGENTS.md", "CLAUDE.md", "pyproject.toml", "Cargo.toml", "go.mod", ".gitignore"]);
+	const generic = new Set([
+		"README.md",
+		"README",
+		"tests",
+		"docs",
+		"data",
+		"test",
+		"main",
+		"utils",
+		"index.ts",
+		"index.js",
+		"__init__.py",
+		"conftest.py",
+		"setup.py",
+		"package.json",
+		"tsconfig.json",
+		"Makefile",
+		"LICENSE",
+		"SKILL.md",
+		"APPEND_SYSTEM.md",
+		"AGENTS.md",
+		"CLAUDE.md",
+		"pyproject.toml",
+		"Cargo.toml",
+		"go.mod",
+		".gitignore",
+	]);
 	const out = new Set<string>();
 	for (const n of names) {
 		if (generic.has(n) || n.length <= 3) continue;

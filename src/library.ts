@@ -70,7 +70,14 @@ export interface UpdateResult {
 	added: boolean;
 }
 
-const UseFile = Schema.Struct({ job: Schema.String, task: Schema.String, at: Schema.String, cited: Schema.Boolean, containment: Schema.Number, kept: Schema.Boolean });
+const UseFile = Schema.Struct({
+	job: Schema.String,
+	task: Schema.String,
+	at: Schema.String,
+	cited: Schema.Boolean,
+	containment: Schema.Number,
+	kept: Schema.Boolean,
+});
 const RevisionFile = Schema.Struct({ job: Schema.String, task: Schema.String, at: Schema.String, summary: Schema.String });
 
 /** stats.json; every key optional, so entries from older versions still decode. */
@@ -89,7 +96,14 @@ const ARCHIVE = "_archive";
 
 export function domainOf(experience: string): string {
 	const m = /^##\s*Domain\s*\n+\s*([^\n]+)/im.exec(experience);
-	return (m?.[1] ?? "general").trim().replace(/[`*]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "general";
+	return (
+		(m?.[1] ?? "general")
+			.trim()
+			.replace(/[`*]/g, "")
+			.toLowerCase()
+			.replace(/[^a-z0-9]+/g, "-")
+			.replace(/^-|-$/g, "") || "general"
+	);
 }
 
 /** "## Status\nretired: <reason>" retires an entry. */
@@ -118,7 +132,10 @@ export interface Citations {
 
 /** Read the citations out of the free-text notes that the editors and the composer wrote. */
 export function citations(entries: readonly string[], editorNotes: readonly string[], composeNotes: string): Citations {
-	const keptLines = composeNotes.split("\n").filter((l) => /^[\s>*`-]*(kept|revised)\b/i.test(l)).join("\n");
+	const keptLines = composeNotes
+		.split("\n")
+		.filter((l) => /^[\s>*`-]*(kept|revised)\b/i.test(l))
+		.join("\n");
 	return { cited: citedIn(entries, [...editorNotes, composeNotes].join("\n")), kept: citedIn(entries, keptLines) };
 }
 
@@ -159,7 +176,13 @@ export class Library {
 	 * material taken into a candidate (provenance), and whether that material survived probe
 	 * and compose into the adopted harness. Also returns the adopted harness's provenance.
 	 */
-	assessReuse(o: { task: string; base: Tree; candidates: Tree[]; adopted: Tree; citations: Citations }): Effect.Effect<{ used: UsedEntry[]; provenance: Record<string, number> }, FsError> {
+	assessReuse(o: {
+		task: string;
+		base: Tree;
+		candidates: Tree[];
+		adopted: Tree;
+		citations: Citations;
+	}): Effect.Effect<{ used: UsedEntry[]; provenance: Record<string, number> }, FsError> {
 		return fsTry(() => {
 			const changed = !treesEqual(o.adopted, o.base);
 			const entries = this.entriesSync().filter((x) => x !== o.task);
@@ -169,7 +192,12 @@ export class Library {
 			const used = entries
 				.map((e) => {
 					const containment = Math.max(0, ...provCands.map((pc) => pc[e] ?? 0));
-					return { entry: e, cited: o.citations.cited.includes(e), containment, kept: changed && ((provAdopted[e] ?? 0) >= REUSE_MIN || o.citations.kept.includes(e)) };
+					return {
+						entry: e,
+						cited: o.citations.cited.includes(e),
+						containment,
+						kept: changed && ((provAdopted[e] ?? 0) >= REUSE_MIN || o.citations.kept.includes(e)),
+					};
 				})
 				.filter((u) => u.cited || u.containment >= REUSE_MIN);
 			return { used, provenance: provAdopted };
@@ -182,7 +210,15 @@ export class Library {
 	 * wrote an experience. A rewrite counts only when it changes the entry and is still an
 	 * experience note (a "## Lessons" section) or a retirement ("## Status" retired), not a wipe.
 	 */
-	update(o: { job: string; task: string; used: UsedEntry[]; rewrites: Record<string, string>; experience: string | null; adopted: Tree; names: string[] }): Effect.Effect<UpdateResult, FsError> {
+	update(o: {
+		job: string;
+		task: string;
+		used: UsedEntry[];
+		rewrites: Record<string, string>;
+		experience: string | null;
+		adopted: Tree;
+		names: string[];
+	}): Effect.Effect<UpdateResult, FsError> {
 		return fsTry(() => {
 			const at = new Date().toISOString();
 			for (const u of o.used) this.recordUse(u.entry, { job: o.job, task: o.task, at, cited: u.cited, containment: u.containment, kept: u.kept });
@@ -370,7 +406,14 @@ export function provenance(tree: Tree, base: Tree, entries: readonly string[], h
 			// Same component: the same path, or (for a skill copied under a new name) the same
 			// file inside any of the entry's skills.
 			const sub = /^skills\/[^/]+\/(.+)$/.exec(path)?.[1];
-			const sources = h[path] !== undefined ? [h[path]] : sub ? Object.entries(h).filter(([q]) => q.startsWith("skills/") && q.endsWith(`/${sub}`)).map(([, t]) => t) : [];
+			const sources =
+				h[path] !== undefined
+					? [h[path]]
+					: sub
+						? Object.entries(h)
+								.filter(([q]) => q.startsWith("skills/") && q.endsWith(`/${sub}`))
+								.map(([, t]) => t)
+						: [];
 			const srcSet = new Set(sources.join("\n").split("\n").map(norm));
 			found += lines.filter((l) => srcSet.has(norm(l))).length;
 		}

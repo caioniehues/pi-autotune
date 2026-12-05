@@ -40,7 +40,9 @@ export default function (pi: ExtensionAPI) {
 		const fresh = !sm.getEntries().some((e) => e.type === "message");
 		const id = sm.getSessionId();
 		if (fresh && id && sm.getSessionFile()) {
-			snapping = runtime().runPromise(captureStart(paths(getAgentDir()).work, id, ctx.cwd)).catch(() => undefined);
+			snapping = runtime()
+				.runPromise(captureStart(paths(getAgentDir()).work, id, ctx.cwd))
+				.catch(() => undefined);
 		}
 	});
 	pi.on("session_shutdown", async (e) => {
@@ -213,7 +215,9 @@ export default function (pi: ExtensionAPI) {
 				}
 				const noCheck = verifyTasks.filter((t) => !t.check).map((t) => t.id);
 				if (noCheck.length) return void ctx.ui.notify(`--verify tasks need a check: ${noCheck.join(", ")}`, "error");
-				const [trainFps, verifyFps] = await Effect.runPromise(Effect.all([Effect.forEach(tasks, (t) => t.fingerprint()), Effect.forEach(verifyTasks, (t) => t.fingerprint())]));
+				const [trainFps, verifyFps] = await Effect.runPromise(
+					Effect.all([Effect.forEach(tasks, (t) => t.fingerprint()), Effect.forEach(verifyTasks, (t) => t.fingerprint())]),
+				);
 				const clash = verifyTasks.filter((_, i) => trainFps.includes(verifyFps[i])).map((t) => t.id);
 				if (clash.length) return void ctx.ui.notify(`--verify tasks must be held out from training: ${clash.join(", ")}`, "error");
 				frozen = Object.fromEntries(verifyTasks.map((t, i) => [t.id, verifyFps[i]]));
@@ -252,7 +256,9 @@ export default function (pi: ExtensionAPI) {
 					verifyTasks.length
 						? `Learning in the background: up to ${max.total} runs of ${worker} (${max.learn} to learn, ${max.total - max.learn} to verify), studied by ${improver}.`
 						: `Learning in the background: up to ${max.total} runs of ${worker} (${perTask.reference} replay of your task, up to ${perTask.probes} candidate fixes, ${perTask.check} check of the merged fix)${tasks.length > 1 ? ` per task × ${tasks.length}` : ""}, studied by ${improver}.`,
-					`Requests at once: ${Object.entries(config.concurrency).map(([k, v]) => `${k} ${v}`).join(", ")} (change in ${join(p.state, "config.json")}).`,
+					`Requests at once: ${Object.entries(config.concurrency)
+						.map(([k, v]) => `${k} ${v}`)
+						.join(", ")} (change in ${join(p.state, "config.json")}).`,
 					"Keep working. Nothing in your pi changes until you say yes at the end.",
 					'To cancel: "/learn stop"',
 					...notes.map((n) => `Note: ${n}`),

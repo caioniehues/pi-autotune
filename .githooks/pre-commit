@@ -1,5 +1,5 @@
 #!/bin/sh
-# Typecheck and test exactly what is staged, so a partial commit is checked as it will be committed.
+# Format-check, typecheck and test exactly what is staged, so a partial commit is checked as it will be committed.
 # Enable once per clone: git config core.hooksPath .githooks
 set -e
 root=$(git rev-parse --show-toplevel)
@@ -12,6 +12,11 @@ ln -s "$root/node_modules" "$dir/node_modules"
 # Git exports GIT_INDEX_FILE and others to hooks; the tests run git in their own folders.
 for v in $(env | sed -n 's/^\(GIT_[A-Za-z_]*\)=.*/\1/p'); do unset "$v"; done
 cd "$dir"
+if ! npx biome format . >"$dir/.format.log" 2>&1; then
+	echo "pre-commit: some staged files are not formatted; run npm run format:" >&2
+	grep -E '^\S+\.(ts|mjs|json)' "$dir/.format.log" | head -30 >&2
+	exit 1
+fi
 if ! npm run typecheck >"$dir/.typecheck.log" 2>&1; then
 	echo "pre-commit: typecheck failed on the staged files:" >&2
 	tail -30 "$dir/.typecheck.log" >&2

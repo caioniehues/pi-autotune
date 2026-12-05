@@ -40,7 +40,11 @@ const V = { forbidden: new Set<string>(), existingSkills: new Set<string>(), alw
 const skill = (name: string, body = "Do the thing.") => `---\nname: ${name}\ndescription: when x\n---\n${body}\n`;
 
 test("validator: a well-formed overlay passes", () => {
-	const t = { "APPEND_SYSTEM.md": "Use the `audit-data` skill when auditing exports.", "skills/audit-data/SKILL.md": skill("audit-data", "Run `scripts/survey.py`."), "skills/audit-data/scripts/survey.py": "#!/usr/bin/env python3\nprint(1)\n" };
+	const t = {
+		"APPEND_SYSTEM.md": "Use the `audit-data` skill when auditing exports.",
+		"skills/audit-data/SKILL.md": skill("audit-data", "Run `scripts/survey.py`."),
+		"skills/audit-data/scripts/survey.py": "#!/usr/bin/env python3\nprint(1)\n",
+	};
 	assert.deepEqual(validate(t, V), []);
 });
 
@@ -55,7 +59,11 @@ test("validator: structure, portability and generality errors", () => {
 		},
 		{ ...V, forbidden: new Set(["billing_core.py"]), existingSkills: new Set(["good"]) },
 	);
-	const has = (s: string) => assert.ok(errs.some((e) => e.includes(s)), `expected an error containing: ${s}\n${errs.join("\n")}`);
+	const has = (s: string) =>
+		assert.ok(
+			errs.some((e) => e.includes(s)),
+			`expected an error containing: ${s}\n${errs.join("\n")}`,
+		);
 	has("off-surface path: SYSTEM.md");
 	has("template braces");
 	has("APPEND_SYSTEM.md references `scripts/foo.py`");
@@ -76,17 +84,23 @@ test("validator: generality tripwire matches whole names only", () => {
 });
 
 test("distinctive names keep identifiers, drop plain words", () => {
-	assert.deepEqual([...distinctiveNames(["total", "checkout", "shipping_cost", "invoice.py", "parseRow", "README.md", "abc"])].sort(), ["invoice.py", "parseRow", "shipping_cost"]);
+	assert.deepEqual([...distinctiveNames(["total", "checkout", "shipping_cost", "invoice.py", "parseRow", "README.md", "abc"])].sort(), [
+		"invoice.py",
+		"parseRow",
+		"shipping_cost",
+	]);
 });
 
 test("script check: shebang, interpreter and syntax", async () => {
-	const errs = await go(checkScripts({
-		"skills/s/SKILL.md": skill("s"),
-		"skills/s/scripts/a.py": "print(1)\n",
-		"skills/s/scripts/b.py": "#!/usr/bin/env python3\ndef (:\n",
-		"skills/s/scripts/c.sh": "#!/bin/sh\necho ok\n",
-		"skills/s/scripts/d.rb": "#!/usr/bin/env no-such-interpreter-xyz\nputs 1\n",
-	}));
+	const errs = await go(
+		checkScripts({
+			"skills/s/SKILL.md": skill("s"),
+			"skills/s/scripts/a.py": "print(1)\n",
+			"skills/s/scripts/b.py": "#!/usr/bin/env python3\ndef (:\n",
+			"skills/s/scripts/c.sh": "#!/bin/sh\necho ok\n",
+			"skills/s/scripts/d.rb": "#!/usr/bin/env no-such-interpreter-xyz\nputs 1\n",
+		}),
+	);
 	assert.equal(errs.length, 3, errs.join("\n"));
 	assert.ok(errs[0].includes("a.py: needs a shebang"));
 	assert.ok(errs[1].includes("b.py: syntax check failed"));
@@ -181,7 +195,18 @@ test("tree diff", () => {
 test("permutation tests", () => {
 	assert.equal(permTest([1, 1, 1], [1, 1, 1]), 1);
 	assert.ok(permTest([0, 0, 0, 0, 0, 0], [1, 1, 1, 1, 1, 1]) < 0.01);
-	assert.ok(stratifiedPerm([[[0, 0, 0, 0], [1, 1, 1, 1]], [[0.5, 0.5, 0.5], [1, 1, 1]]]) < 0.05);
+	assert.ok(
+		stratifiedPerm([
+			[
+				[0, 0, 0, 0],
+				[1, 1, 1, 1],
+			],
+			[
+				[0.5, 0.5, 0.5],
+				[1, 1, 1],
+			],
+		]) < 0.05,
+	);
 	assert.equal(permTest([0.2, 0.9], [0.2, 0.9]), permTest([0.2, 0.9], [0.2, 0.9]), "seeded: reproducible");
 });
 
@@ -233,10 +258,24 @@ test("install refuses an overlay that clashes with the user's files and changes 
 	mkdirSync(join(agent, "extensions"));
 	writeFileSync(join(agent, "extensions", "guard.ts"), "// the user's own\n");
 	writeFileSync(join(agent, "extensions", "audit.ts"), "// the user's own\n");
-	const before = { append: readFileSync(join(agent, "APPEND_SYSTEM.md"), "utf8"), installed: readFileSync(join(p.state, "installed.json"), "utf8"), backups: readdirSync(join(p.state, "backups")) };
-	assert.throws(() => sync(install(p, { "APPEND_SYSTEM.md": "Two.", "skills/two/SKILL.md": skill("two"), "extensions/guard.ts": "// ours\n", "extensions/audit.ts": "// ours\n" }, "j2")), {
-		message: "Not applied: your pi already has extensions/audit.ts, extensions/guard.ts, which /learn did not install. Nothing was changed.",
-	});
+	const before = {
+		append: readFileSync(join(agent, "APPEND_SYSTEM.md"), "utf8"),
+		installed: readFileSync(join(p.state, "installed.json"), "utf8"),
+		backups: readdirSync(join(p.state, "backups")),
+	};
+	assert.throws(
+		() =>
+			sync(
+				install(
+					p,
+					{ "APPEND_SYSTEM.md": "Two.", "skills/two/SKILL.md": skill("two"), "extensions/guard.ts": "// ours\n", "extensions/audit.ts": "// ours\n" },
+					"j2",
+				),
+			),
+		{
+			message: "Not applied: your pi already has extensions/audit.ts, extensions/guard.ts, which /learn did not install. Nothing was changed.",
+		},
+	);
 	assert.equal(readFileSync(join(agent, "APPEND_SYSTEM.md"), "utf8"), before.append);
 	assert.equal(readFileSync(join(p.state, "installed.json"), "utf8"), before.installed);
 	assert.deepEqual(readdirSync(join(p.state, "backups")), before.backups, "no backup was taken");
@@ -299,7 +338,9 @@ test("limiter caps in-flight requests per provider and records queue time", asyn
 				const base = lim.baseUrlFor("run-1", "local", upstream);
 				const bodies = yield* Effect.promise(() =>
 					Promise.all(
-						[1, 2, 3, 4].map(() => fetch(`${base}/chat/completions?x=1`, { method: "POST", headers: { authorization: "Bearer k" }, body: "{}" }).then((r) => r.json())),
+						[1, 2, 3, 4].map(() =>
+							fetch(`${base}/chat/completions?x=1`, { method: "POST", headers: { authorization: "Bearer k" }, body: "{}" }).then((r) => r.json()),
+						),
 					),
 				);
 				assert.equal(peak, 1, "local provider: one request at a time");
@@ -374,7 +415,10 @@ test("looksLocal", () => {
 
 test("routeModels points every provider at the limiter, adds built-ins", async () => {
 	const d = tmp();
-	writeFileSync(join(d, "models.json"), JSON.stringify({ providers: { vllm: { baseUrl: "http://10.0.0.2:8000/v1", api: "openai-completions", models: [{ id: "q" }] } } }));
+	writeFileSync(
+		join(d, "models.json"),
+		JSON.stringify({ providers: { vllm: { baseUrl: "http://10.0.0.2:8000/v1", api: "openai-completions", models: [{ id: "q" }] } } }),
+	);
 	await go(
 		Effect.gen(function* () {
 			const lim = yield* Limiter.make(() => 1);
@@ -443,7 +487,13 @@ test("folder tasks: hidden markers, grader by JSON line or exit code", async () 
 
 const sessionFile = (dir: string, cwd: string, started: string, msgs: object[]) => {
 	const f = join(dir, "s.jsonl");
-	writeFileSync(f, [JSON.stringify({ type: "session", version: 3, id: "01aa-test-session", timestamp: started, cwd }), ...msgs.map((m) => JSON.stringify({ type: "message", message: m }))].join("\n"));
+	writeFileSync(
+		f,
+		[
+			JSON.stringify({ type: "session", version: 3, id: "01aa-test-session", timestamp: started, cwd }),
+			...msgs.map((m) => JSON.stringify({ type: "message", message: m })),
+		].join("\n"),
+	);
 	return f;
 };
 const user = (t: string) => ({ role: "user", content: [{ type: "text", text: t }] });
@@ -472,7 +522,11 @@ test("readSession follows the active branch; edits from a branch left with /tree
 	assert.equal(r.model, "vllm/q", "turns on the abandoned branch do not count");
 	assert.ok(!r.trajectory.includes("abandoned") && r.trajectory.includes("the real follow-up"), r.trajectory);
 	assert.deepEqual(r.writes, ["a.py"]);
-	assert.deepEqual(r.edits, [{ path: "a.py", edits: [{ oldText: "x", newText: "z" }] }], "the abandoned edit changed the file, so the start state must undo it");
+	assert.deepEqual(
+		r.edits,
+		[{ path: "a.py", edits: [{ oldText: "x", newText: "z" }] }],
+		"the abandoned edit changed the file, so the start state must undo it",
+	);
 	writeFileSync(f, "");
 	assert.deepEqual(sync(readSession(f)).prompts, [], "an empty file has nothing to learn");
 });
@@ -556,7 +610,15 @@ test("reconstructStart: files born during the session are left out, the session'
 	writeFileSync(join(cwd, "old.py"), "a = 10\nb = 2\n"); // the session edited it
 	writeFileSync(join(cwd, "made.py"), "new\n"); // the session created it
 	const work = tmp();
-	const snap = await go(reconstructStart(work, { id: "sid-r", cwd, started, edits: [{ path: "old.py", edits: [{ oldText: "a = 1\n", newText: "a = 10\n" }] }], writes: ["made.py"] }));
+	const snap = await go(
+		reconstructStart(work, {
+			id: "sid-r",
+			cwd,
+			started,
+			edits: [{ path: "old.py", edits: [{ oldText: "a = 1\n", newText: "a = 10\n" }] }],
+			writes: ["made.py"],
+		}),
+	);
 	const files = sync(readTree(join(snapDir(work, "sid-r"), "files")));
 	assert.deepEqual(files, { "old.py": "a = 1\nb = 2\n" });
 	assert.equal(snap.reconstructed, true);
@@ -582,7 +644,16 @@ dropped -> nothing from existing overlay -> context/harness/ was empty.`;
 	const hedged = checkConsolidateNotes("kept -> skill X -> t3-discount, plausible but untested", ["t3-discount"]);
 	assert.match(hedged.join(), /described as "plausible"/);
 	assert.match(checkConsolidateNotes("kept -> skill X -> seems useful", ["t3-discount"]).join(), /cites no library entry/);
-	assert.deepEqual(checkConsolidateNotes(real.split("\n").filter((l) => !l.startsWith("retained")).join("\n"), ["t3-discount"]), []);
+	assert.deepEqual(
+		checkConsolidateNotes(
+			real
+				.split("\n")
+				.filter((l) => !l.startsWith("retained"))
+				.join("\n"),
+			["t3-discount"],
+		),
+		[],
+	);
 	assert.equal(checkConsolidateNotes("no decisions here", ["t3-discount"]).length, 1);
 });
 
@@ -602,7 +673,17 @@ test("model picker: the user's own models first, typed search for the rest", () 
 
 test("progress widget: readable, fits the width, compact when narrow, no internal labels", () => {
 	const steps = ["reference", "propose", "probe", "compose", "check", "reflect", "merge"];
-	const p = { task: "my-project", taskNo: 1, tasks: 1, steps, stage: "probe", detail: "testing 2 candidates (1/2)", started: 0, stageStarted: 100_000, state: "running" as const };
+	const p = {
+		task: "my-project",
+		taskNo: 1,
+		tasks: 1,
+		steps,
+		stage: "probe",
+		detail: "testing 2 candidates (1/2)",
+		started: 0,
+		stageStarted: 100_000,
+		state: "running" as const,
+	};
 	const wide = renderProgress(p, 120, 2, 161_000);
 	assert.equal(wide.length, 3);
 	assert.match(wide[0], /^⠹ learning  my-project   ▰▰▰▱▱▱▱ +2:41$/);
@@ -639,7 +720,11 @@ test("interrupting a run (/learn stop) kills the whole tree at once", async () =
 
 test("searchable model picker: yours first, every word anywhere, exact and closer first", () => {
 	const all = ["gw/acme/fast-model", "gw/acme/fast-model-1017", "gw/acme/fast-model-1017:batch", "gw/acme/pro-model", "local/q-27b", "gw/other/fast-thing"];
-	assert.deepEqual(rankModels("", all, ["local/q-27b"], "gw/acme/fast-model-1017").slice(0, 3), ["gw/acme/fast-model-1017", "local/q-27b", "gw/acme/fast-model"]);
+	assert.deepEqual(rankModels("", all, ["local/q-27b"], "gw/acme/fast-model-1017").slice(0, 3), [
+		"gw/acme/fast-model-1017",
+		"local/q-27b",
+		"gw/acme/fast-model",
+	]);
 	assert.deepEqual(rankModels("acme fast", all, []), ["gw/acme/fast-model", "gw/acme/fast-model-1017", "gw/acme/fast-model-1017:batch"]);
 	assert.deepEqual(rankModels("FAST 1017", all, []), ["gw/acme/fast-model-1017", "gw/acme/fast-model-1017:batch"]);
 	assert.equal(rankModels("fast-model-1017", all, [])[0], "gw/acme/fast-model-1017", "exact id first");
@@ -735,10 +820,16 @@ test("checkPiConfig refuses a models.json or settings.json that does not decode,
 	writeFileSync(join(d, "models.json"), JSON.stringify({ providers: { vllm: { baseUrl: "http://h/v1", api: "openai-completions" } } }));
 	await go(checkPiConfig(d));
 	writeFileSync(join(d, "models.json"), JSON.stringify({ providers: { vllm: { baseUrl: 8000 } } }));
-	await assert.rejects(go(checkPiConfig(d)), (e: { _tag?: string; message?: string }) => e._tag === "PiConfigInvalid" && e.message!.startsWith(join(d, "models.json")));
+	await assert.rejects(
+		go(checkPiConfig(d)),
+		(e: { _tag?: string; message?: string }) => e._tag === "PiConfigInvalid" && e.message!.startsWith(join(d, "models.json")),
+	);
 	writeFileSync(join(d, "models.json"), "{}");
 	writeFileSync(join(d, "settings.json"), "{not json");
-	await assert.rejects(go(checkPiConfig(d)), (e: { _tag?: string; message?: string }) => e._tag === "PiConfigInvalid" && e.message!.startsWith(join(d, "settings.json")));
+	await assert.rejects(
+		go(checkPiConfig(d)),
+		(e: { _tag?: string; message?: string }) => e._tag === "PiConfigInvalid" && e.message!.startsWith(join(d, "settings.json")),
+	);
 });
 
 test("/learn completions: none for a word typed in full, so Enter sends the line", () => {

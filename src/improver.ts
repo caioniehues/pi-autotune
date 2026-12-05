@@ -202,10 +202,7 @@ export function make(d: Deps) {
 			yield* d.ran(spec, outcome);
 			d.log(`${spec.label}: done ($${cost.toFixed(4)})`);
 			return outcome;
-		}).pipe(
-			Effect.ensuring(Effect.orDie(rmrf(wd))),
-			d.slot.withPermit,
-		);
+		}).pipe(Effect.ensuring(Effect.orDie(rmrf(wd))), d.slot.withPermit);
 	};
 	return { run };
 }

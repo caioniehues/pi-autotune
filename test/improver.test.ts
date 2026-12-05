@@ -50,9 +50,16 @@ function setup() {
 		ran: (spec) => Effect.sync(() => void ran.push(spec.record)),
 	});
 	const calls = (): Array<{ argv: string[]; agentDir: string; cwd: string; harness: boolean; prompt: string }> =>
-		existsSync(callsFile) ? readFileSync(callsFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : [];
+		existsSync(callsFile)
+			? readFileSync(callsFile, "utf8")
+					.trim()
+					.split("\n")
+					.map((l) => JSON.parse(l))
+			: [];
 	const run = (spec: Partial<Improver.Spec> & { record: string }) =>
-		Effect.runPromise(sessions.run({ runId: spec.record, label: spec.record, prompt: "MODE:good", context: {}, markers: [], ...spec }).pipe(Effect.provide(AppLayer)));
+		Effect.runPromise(
+			sessions.run({ runId: spec.record, label: spec.record, prompt: "MODE:good", context: {}, markers: [], ...spec }).pipe(Effect.provide(AppLayer)),
+		);
 	return { jobDir, log, ran, calls, run };
 }
 
@@ -70,14 +77,23 @@ test("improver session: edits the overlay in place, isolated flags, cached resul
 		},
 	};
 	const o = await s.run(spec);
-	assert.deepEqual(o, { tree: { "keep.md": "k", "a.md": "ok" }, notes: "first line\n  second line", outputs: {}, cost: 0.001, validator: [[]], fellBack: false });
+	assert.deepEqual(o, {
+		tree: { "keep.md": "k", "a.md": "ok" },
+		notes: "first line\n  second line",
+		outputs: {},
+		cost: 0.001,
+		validator: [[]],
+		fellBack: false,
+	});
 	assert.deepEqual(notesSeen, ["first line\n  second line"], "the check gets the notes inside <notes>, trimmed");
 	const [c] = s.calls();
 	for (const f of ["-na", "-nc", "--no-mcp", "-ne", "-ns", "-np"]) assert.ok(c.argv.includes(f), `pi runs with ${f}`);
 	assert.equal(c.agentDir, join(s.jobDir, "scratch", "s", "agent"));
 	assert.equal(c.cwd, join(s.jobDir, "scratch", "s", "ws"));
 	assert.deepEqual(s.log, ["s: working", "s: done ($0.0010)"]);
-	assert.ok(existsSync(join(s.jobDir, "s", "result.json")) && existsSync(join(s.jobDir, "s", "trajectory.md")) && existsSync(join(s.jobDir, "s", "events1.jsonl")));
+	assert.ok(
+		existsSync(join(s.jobDir, "s", "result.json")) && existsSync(join(s.jobDir, "s", "trajectory.md")) && existsSync(join(s.jobDir, "s", "events1.jsonl")),
+	);
 	assert.ok(!existsSync(join(s.jobDir, "scratch", "s")), "the workspace is removed");
 	assert.deepEqual(await s.run(spec), o, "a second run returns the cached result");
 	assert.equal(s.calls().length, 1, "without running pi again");
@@ -93,7 +109,12 @@ test("improver session: one retry with the validator's findings, then the starti
 	assert.deepEqual(fixed.tree, { "a.md": "ok" });
 	assert.equal(fixed.cost, 0.002);
 	assert.equal(fixed.fellBack, false);
-	assert.ok(s.calls()[1].prompt.startsWith("MODE:fix\n\n## Your previous edit was REJECTED by the validator\n- a.md is bad\n- second\nYour edits are still in context/harness/."), s.calls()[1].prompt);
+	assert.ok(
+		s
+			.calls()[1]
+			.prompt.startsWith("MODE:fix\n\n## Your previous edit was REJECTED by the validator\n- a.md is bad\n- second\nYour edits are still in context/harness/."),
+		s.calls()[1].prompt,
+	);
 	assert.ok(readFileSync(join(s.jobDir, "f", "trajectory.md"), "utf8").includes("\n\n[RETRY]\n"));
 	assert.ok(existsSync(join(s.jobDir, "f", "events2.jsonl")));
 	assert.ok(s.log.includes("f: validator rejected 2 issue(s); one retry"));
@@ -125,7 +146,10 @@ test("improver session: grader material anywhere in the workspace refuses the se
 	};
 	const fds = readdirSync("/proc/self/fd").length;
 	await refused({ record: "ctx", context: { "task.md": "compare with secret.json" } }, "context/task.md");
-	await refused({ record: "src", source: (dst) => Effect.sync(() => (mkdirSync(dst, { recursive: true }), writeFileSync(join(dst, "x.txt"), "secret.json"))) }, "context/source/x.txt");
+	await refused(
+		{ record: "src", source: (dst) => Effect.sync(() => (mkdirSync(dst, { recursive: true }), writeFileSync(join(dst, "x.txt"), "secret.json"))) },
+		"context/source/x.txt",
+	);
 	await refused({ record: "har", harness: { "a.md": "see secret.json" } }, "context/harness/a.md");
 	await refused({ record: "utf8", context: { "n.md": "see café.txt" } }, "context/n.md");
 	const W = Improver.LEAK_WINDOW;
@@ -138,7 +162,12 @@ test("improver session: grader material anywhere in the workspace refuses the se
 	assert.ok(readdirSync("/proc/self/fd").length <= fds, "every file the check opened is closed");
 	// Longer names and names after `.` are not the marker, also across a window boundary.
 	const name = "secret.json";
-	await s.run({ record: "ok1", prompt: "MODE:reflect", markers: [name], context: { "w.txt": `${"a".repeat(W - name.length - 1)} ${name}5 ${"a".repeat(50)}` } });
+	await s.run({
+		record: "ok1",
+		prompt: "MODE:reflect",
+		markers: [name],
+		context: { "w.txt": `${"a".repeat(W - name.length - 1)} ${name}5 ${"a".repeat(50)}` },
+	});
 	await s.run({ record: "ok2", prompt: "MODE:reflect", markers: [name], context: { "w.txt": `${"a".repeat(W - 1)}.${name}` } });
 	// Edges of a window: the name ends past the window, starts one byte before it after a `.`, or starts past it.
 	await s.run({ record: "ok3", prompt: "MODE:reflect", markers: [name, "zz.q"], context: { "w.txt": `${"a".repeat(W - 2)} ${name}5` } });

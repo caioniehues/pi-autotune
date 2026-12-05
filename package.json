@@ -25,12 +25,14 @@
   },
   "scripts": {
     "test": "node --test test/*.test.ts",
+    "format": "biome format --write .",
     "typecheck": "tsc --noEmit && effect-language-service diagnostics --project tsconfig.json --format text --severity error,warning"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.10",
     "@earendil-works/pi-coding-agent": "1.8.0",
     "@effect/language-service": "^0.87.5",
     "@types/node": "^24.0.0",

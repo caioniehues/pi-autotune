@@ -128,11 +128,23 @@ const folderTask = (dir: string): Effect.Effect<Task, TaskFolderInvalid | FsErro
 		return folderTaskOf(dir, ws, prompt, checkCmd, markers, isNoise);
 	});
 
-function folderTaskOf(dir: string, ws: string, prompt: string, checkCmd: readonly string[] | undefined, markers: Set<string>, isNoise: (rel: string) => boolean): Task {
+function folderTaskOf(
+	dir: string,
+	ws: string,
+	prompt: string,
+	checkCmd: readonly string[] | undefined,
+	markers: Set<string>,
+	isNoise: (rel: string) => boolean,
+): Task {
 	return {
 		id: basename(dir),
 		kind: "folder",
-		title: `${basename(dir)}: ${prompt.split("\n").find((l) => l.trim())?.slice(0, 80) ?? ""}`,
+		title: `${basename(dir)}: ${
+			prompt
+				.split("\n")
+				.find((l) => l.trim())
+				?.slice(0, 80) ?? ""
+		}`,
 		prompt: `${prompt.trim()}\n\nWork in the current directory.`,
 		hiddenMarkers: [...markers],
 		prepareWorkspace: (dst) =>
@@ -165,8 +177,7 @@ function folderTaskOf(dir: string, ws: string, prompt: string, checkCmd: readonl
 				const files = listFiles(ws, isNoise);
 				const names = files.map((f) => basename(f));
 				for (const f of files) {
-					if (/\.(py|ts|js|mjs|go|rs|java|rb|kt|swift|c|h|cpp|cs)$/.test(f))
-						names.push(...definedNames(readFileSync(join(ws, f), "utf8")));
+					if (/\.(py|ts|js|mjs|go|rs|java|rb|kt|swift|c|h|cpp|cs)$/.test(f)) names.push(...definedNames(readFileSync(join(ws, f), "utf8")));
 				}
 				return [...distinctiveNames(names)];
 			}),
@@ -298,7 +309,17 @@ export function sessionPrompt(prompts: string[]): string {
 		.join("\n")}\n\nDo all of it.`;
 }
 
-const HEAVY_SPECS = ["**/.git/**", "**/node_modules/**", "**/.venv/**", "**/venv/**", "**/__pycache__/**", "**/.cache/**", "**/dist/**", "**/build/**", "**/target/**"].map((g) => `:(exclude,glob)${g}`);
+const HEAVY_SPECS = [
+	"**/.git/**",
+	"**/node_modules/**",
+	"**/.venv/**",
+	"**/venv/**",
+	"**/__pycache__/**",
+	"**/.cache/**",
+	"**/dist/**",
+	"**/build/**",
+	"**/target/**",
+].map((g) => `:(exclude,glob)${g}`);
 
 function textTree(dir: string): Record<string, string> {
 	const out: Record<string, string> = {};

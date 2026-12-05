@@ -77,7 +77,6 @@ export function parseJson(text: string): unknown {
 	}
 }
 
-
 /** Decode each line of a JSONL text; lines that are not valid are skipped. */
 export function decodeJsonLines<S extends Schema.ConstraintDecoder<unknown>>(schema: S, text: string): S["Type"][] {
 	const decode = Schema.decodeUnknownOption(schema);

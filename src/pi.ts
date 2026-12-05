@@ -50,7 +50,9 @@ export const runPi = (r: PiRun): Effect.Effect<PiResult, FsError, ChildProcessSp
 	Effect.gen(function* () {
 		const depth = Number(process.env[DEPTH_ENV] ?? 0);
 		if (depth >= MAX_DEPTH)
-			return yield* Effect.die(new Error(`runPi is nested ${depth} deep: the pi command (${piCommand(r.command).join(" ")}) probably starts itself; set config.piCommand`));
+			return yield* Effect.die(
+				new Error(`runPi is nested ${depth} deep: the pi command (${piCommand(r.command).join(" ")}) probably starts itself; set config.piCommand`),
+			);
 		const env: NodeJS.ProcessEnv = {};
 		for (const [k, v] of Object.entries(process.env)) if (!k.startsWith("PI_")) env[k] = v;
 		env.PI_CODING_AGENT_DIR = r.agentDir;

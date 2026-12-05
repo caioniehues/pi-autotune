@@ -16,7 +16,12 @@ const Open = <F extends Schema.Struct.Fields>(fields: F) => Schema.StructWithRes
 
 /** The part of pi's models.json that the limiter rewrites. */
 const ModelsFile = Open({
-	providers: Schema.optionalKey(Schema.Record(Schema.String, Open({ baseUrl: Schema.optionalKey(Schema.String), models: Schema.optionalKey(Schema.Array(Open({ baseUrl: Schema.optionalKey(Schema.String) }))) }))),
+	providers: Schema.optionalKey(
+		Schema.Record(
+			Schema.String,
+			Open({ baseUrl: Schema.optionalKey(Schema.String), models: Schema.optionalKey(Schema.Array(Open({ baseUrl: Schema.optionalKey(Schema.String) }))) }),
+		),
+	),
 });
 
 /** pi's settings.json: any object. */
@@ -54,15 +59,17 @@ const readChecked = <S extends Schema.ConstraintDecoder<unknown>>(file: string, 
 	});
 
 /** Entries of the real agent dir that never go into a copy. */
-const SKIP = (name: string) =>
-	name === "sessions" || name === "auth.json" || name === STATE_DIR_NAME || /\.bak/.test(name) || name === ".DS_Store";
+const SKIP = (name: string) => name === "sessions" || name === "auth.json" || name === STATE_DIR_NAME || /\.bak/.test(name) || name === ".DS_Store";
 
 const cloneDir = (src: string, dst: string, allowHardlinks: boolean): Effect.Effect<void, FsError, ChildProcessSpawner> =>
 	Effect.gen(function* () {
 		// Copy-on-write when the filesystem supports it (btrfs, xfs, APFS): near-free and safe.
 		const attempts: Array<[string, string[]]> =
 			process.platform === "darwin"
-				? [["cp", ["-ac", src, dst]], ["cp", ["-a", src, dst]]]
+				? [
+						["cp", ["-ac", src, dst]],
+						["cp", ["-a", src, dst]],
+					]
 				: [["cp", ["-a", "--reflink=always", src, dst]]];
 		if (allowHardlinks && process.platform !== "darwin") attempts.push(["cp", ["-al", src, dst]]);
 		for (const [cmd, args] of attempts) {
@@ -221,7 +228,12 @@ export const makeProbeAgent = (
 	});
 
 /** The improver's pi: a minimal config with only the improver model. */
-export const makeEditorAgent = (dst: string, realDir: string, model: string, route: (dir: string) => Effect.Effect<void, FsError>): Effect.Effect<void, FsError> =>
+export const makeEditorAgent = (
+	dst: string,
+	realDir: string,
+	model: string,
+	route: (dir: string) => Effect.Effect<void, FsError>,
+): Effect.Effect<void, FsError> =>
 	Effect.andThen(
 		fsTry(() => {
 			rmrfSync(dst);

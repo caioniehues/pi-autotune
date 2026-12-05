@@ -1,0 +1,8 @@
+{
+  "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
+  "files": { "includes": ["src/**", "test/**", "scripts/**", "*.json"] },
+  "formatter": { "indentStyle": "tab", "lineWidth": 160 },
+  "json": { "formatter": { "indentStyle": "space", "indentWidth": 2 } },
+  "linter": { "enabled": false },
+  "assist": { "enabled": false }
+}

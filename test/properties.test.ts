@@ -49,7 +49,16 @@ function manifest(dir: string): Record<string, string> {
 	return out;
 }
 
-const PATHS = ["APPEND_SYSTEM.md", "extensions/a.ts", "extensions/b.ts", "skills/s1/SKILL.md", "skills/s1/scripts/x.sh", "skills/s2/SKILL.md", "skills/s2/notes.md", "extensions/skills/z/a.ts"];
+const PATHS = [
+	"APPEND_SYSTEM.md",
+	"extensions/a.ts",
+	"extensions/b.ts",
+	"skills/s1/SKILL.md",
+	"skills/s1/scripts/x.sh",
+	"skills/s2/SKILL.md",
+	"skills/s2/notes.md",
+	"extensions/skills/z/a.ts",
+];
 const treeOf = (paths: string[], text: string): Tree => Object.fromEntries(paths.map((p) => [p, `${text} ${p}\n`]));
 const skillOf = (rel: string) => /^skills\/([^/]+)\//.exec(rel)?.[1];
 
@@ -117,12 +126,14 @@ test("property: install either applies the overlay or changes nothing", () => {
 });
 
 /** A session tree: entry i continues from entry parents[i] (-1 starts a new root). */
-const sessionTree = fc.integer({ min: 1, max: 30 }).chain((n) =>
-	fc.tuple(
-		fc.tuple(...Array.from({ length: n }, (_, i) => fc.integer({ min: -1, max: i - 1 }))),
-		fc.array(fc.constantFrom("user", "assistant", "command", "model_change"), { minLength: n, maxLength: n }),
-	),
-);
+const sessionTree = fc
+	.integer({ min: 1, max: 30 })
+	.chain((n) =>
+		fc.tuple(
+			fc.tuple(...Array.from({ length: n }, (_, i) => fc.integer({ min: -1, max: i - 1 }))),
+			fc.array(fc.constantFrom("user", "assistant", "command", "model_change"), { minLength: n, maxLength: n }),
+		),
+	);
 
 test("property: readSession follows the same branch as pi's own SessionManager", () => {
 	const root = tmp();

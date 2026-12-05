@@ -137,7 +137,8 @@ export class Runs {
 					medianFirstInput: median(metas.map((m) => m.firstInputTokens ?? 0)),
 					timeouts: metas.filter((m) => m.rc === "timeout").length,
 					skillReads: metas.reduce((x, m) => x + m.skillReads, 0),
-					overlayLoaded: metas.filter((m) => (head || sk.length) && (!head || m.system.addendum.includes(head)) && sk.every((s) => m.system.skills.includes(s))).length,
+					overlayLoaded: metas.filter((m) => (head || sk.length) && (!head || m.system.addendum.includes(head)) && sk.every((s) => m.system.skills.includes(s)))
+						.length,
 					leaks: metas.filter((m) => m.leaks.length).length,
 				},
 				fr,

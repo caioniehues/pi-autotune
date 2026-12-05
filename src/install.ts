@@ -33,8 +33,7 @@ function touchedPaths(...trees: Tree[]): string[] {
 /** The folders on the way to `rels` that do not exist in `root`, deepest first. */
 function missingDirs(root: string, rels: string[]): string[] {
 	const out = new Set<string>();
-	for (const rel of rels)
-		for (let d = dirname(rel); d !== "." && !existsSync(join(root, d)); d = dirname(d)) out.add(d);
+	for (const rel of rels) for (let d = dirname(rel); d !== "." && !existsSync(join(root, d)); d = dirname(d)) out.add(d);
 	return [...out].sort((a, b) => b.split("/").length - a.split("/").length || a.localeCompare(b));
 }
 

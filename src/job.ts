@@ -67,7 +67,12 @@ export const runJob = (o: JobSpec, hooks: JobHooks) =>
 		const limiter = yield* Limiter.make((prov) => o.config.concurrency[prov] ?? 1);
 		const job = new Job(o.jobId, { ...o, limiter, owned, log: hooks.log, stage: hooks.stage });
 		yield* Effect.addFinalizer((exit) =>
-			Effect.orDie(Effect.andThen(rmrf(join(job.dir, "scratch")), Exit.isFailure(exit) ? job.ledger({ stage: "job-error", error: Cause.pretty(exit.cause) }) : Effect.void)),
+			Effect.orDie(
+				Effect.andThen(
+					rmrf(join(job.dir, "scratch")),
+					Exit.isFailure(exit) ? job.ledger({ stage: "job-error", error: Cause.pretty(exit.cause) }) : Effect.void,
+				),
+			),
 		);
 		const before = yield* configHash(o.paths.agentDir);
 		yield* job.init();
@@ -78,7 +83,19 @@ export const runJob = (o: JobSpec, hooks: JobHooks) =>
 			if (Exit.isSuccess(ex)) summaries.push(ex.value);
 			else {
 				yield* job.ledger({ stage: "task-error", task: t.id, error: Cause.pretty(ex.cause) });
-				summaries.push({ task: t.id, title: t.title, adoptedChanged: false, adopted: owned, notes: {}, library: false, provenance: {}, used: [], revised: [], retired: [], skipped: errorMessage(Cause.squash(ex.cause)) });
+				summaries.push({
+					task: t.id,
+					title: t.title,
+					adoptedChanged: false,
+					adopted: owned,
+					notes: {},
+					library: false,
+					provenance: {},
+					used: [],
+					revised: [],
+					retired: [],
+					skipped: errorMessage(Cause.squash(ex.cause)),
+				});
 			}
 		}
 		const cons = yield* job.consolidate();
@@ -131,7 +148,10 @@ function learningLines(summaries: TaskSummary[], lib: LibraryNow): string[] {
 		if (s.skipped) continue;
 		const used = s.used.length
 			? s.used
-					.map((u) => `\`${u.entry}\` (${u.cited ? "cited" : "not cited"}, ${Math.round(u.containment * 100)}% of a candidate taken from it, ${u.kept ? "survived the probes" : "did not survive"})`)
+					.map(
+						(u) =>
+							`\`${u.entry}\` (${u.cited ? "cited" : "not cited"}, ${Math.round(u.containment * 100)}% of a candidate taken from it, ${u.kept ? "survived the probes" : "did not survive"})`,
+					)
 					.join("; ")
 			: "none";
 		lines.push(`- **${s.task}**: reused from the library: ${used}.`);

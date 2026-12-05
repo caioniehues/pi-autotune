@@ -15,7 +15,8 @@ import { exists, type FsError, fsTry, mkdirpSync, readJsonAs, rmrfSync, writeJso
  */
 
 /** Directories that are environment, not work: never copied, never diffed. */
-export const HEAVY = /(^|\/)(\.git|node_modules|\.venv|venv|env|__pycache__|\.cache|\.pytest_cache|\.mypy_cache|\.tox|\.next|dist|build|target|\.gradle|\.idea|\.vscode)(\/|$)/;
+export const HEAVY =
+	/(^|\/)(\.git|node_modules|\.venv|venv|env|__pycache__|\.cache|\.pytest_cache|\.mypy_cache|\.tox|\.next|dist|build|target|\.gradle|\.idea|\.vscode)(\/|$)/;
 const MAX_BYTES = 200 * 1024 * 1024;
 const MAX_FILES = 20_000;
 
@@ -48,7 +49,9 @@ export function snapDir(work: string, sessionId: string): string {
 
 export const loadSnap = (work: string, sessionId: string): Effect.Effect<SnapMeta | null> => {
 	const d = snapDir(work, sessionId);
-	return Effect.flatMap(exists(join(d, ".complete")), (done) => (done ? readJsonAs(Schema.NullOr(SnapMeta), join(d, "meta.json"), null) : Effect.succeed(null)));
+	return Effect.flatMap(exists(join(d, ".complete")), (done) =>
+		done ? readJsonAs(Schema.NullOr(SnapMeta), join(d, "meta.json"), null) : Effect.succeed(null),
+	);
 };
 
 function unsuitable(cwd: string): string | null {
@@ -83,11 +86,11 @@ function copyIn(abs: string, dst: string): void {
 
 const gitInfo = (cwd: string): Effect.Effect<{ root: string; head: string } | null, never, ChildProcessSpawner> =>
 	Effect.gen(function* () {
-			const r = yield* run("git", ["rev-parse", "--show-toplevel"], { cwd, timeoutMs: 20_000 });
-			if (r.code !== 0) return null;
-			const root = r.stdout.trim();
-			const h = yield* run("git", ["-C", root, "rev-parse", "HEAD"], { timeoutMs: 20_000 });
-			return h.code === 0 ? { root, head: h.stdout.trim() } : null;
+		const r = yield* run("git", ["rev-parse", "--show-toplevel"], { cwd, timeoutMs: 20_000 });
+		if (r.code !== 0) return null;
+		const root = r.stdout.trim();
+		const h = yield* run("git", ["-C", root, "rev-parse", "HEAD"], { timeoutMs: 20_000 });
+		return h.code === 0 ? { root, head: h.stdout.trim() } : null;
 	});
 
 /** Capture the starting state of a new session's directory. */
@@ -138,7 +141,14 @@ export const captureStart = (work: string, sessionId: string, cwd: string): Effe
 			});
 			if (!complete) return null; // too big to copy at every session start; /learn falls back to rebuilding
 		}
-		const meta: SnapMeta = { sessionId, cwd, started: new Date().toISOString(), kind: g ? "git" : "dir", ...(g ? { root: g.root, head: g.head, sub: relative(g.root, cwd) } : {}), notes };
+		const meta: SnapMeta = {
+			sessionId,
+			cwd,
+			started: new Date().toISOString(),
+			kind: g ? "git" : "dir",
+			...(g ? { root: g.root, head: g.head, sub: relative(g.root, cwd) } : {}),
+			notes,
+		};
 		yield* fsTry(() => {
 			writeJsonSync(join(d, "meta.json"), meta);
 			writeFileSync(join(d, ".complete"), meta.started);
@@ -167,7 +177,10 @@ export interface EditCall {
  * - otherwise: the files that already existed when it started (creation time), with the
  *   session's own `edit` tool changes reversed. What can't be undone is listed in notes.
  */
-export const reconstructStart = (work: string, rec: Pick<SessionRecord, "id" | "cwd" | "started" | "edits" | "writes">): Effect.Effect<SnapMeta, SessionUnreplayable | FsError, ChildProcessSpawner> =>
+export const reconstructStart = (
+	work: string,
+	rec: Pick<SessionRecord, "id" | "cwd" | "started" | "edits" | "writes">,
+): Effect.Effect<SnapMeta, SessionUnreplayable | FsError, ChildProcessSpawner> =>
 	Effect.gen(function* () {
 		const { cwd, started } = rec;
 		const why = unsuitable(cwd);

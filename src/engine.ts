@@ -119,7 +119,13 @@ export class Job {
 			log: d.log,
 			ran: (spec, o) => {
 				this.improverCost += o.cost;
-				return this.ledger({ stage: spec.harness ? "edit" : "reflect", record: spec.record, cost: o.cost, rejected: o.validator.map((a) => a.length), fellBack: o.fellBack });
+				return this.ledger({
+					stage: spec.harness ? "edit" : "reflect",
+					record: spec.record,
+					cost: o.cost,
+					rejected: o.validator.map((a) => a.length),
+					fellBack: o.fellBack,
+				});
 			},
 		});
 	}
@@ -137,7 +143,7 @@ export class Job {
 			yield* checkPiConfig(this.snap);
 			yield* fsTry(() => {
 				const own = join(this.snap, "skills");
-				if (existsSync(own)) for (const n of readdirSync(own)) (this.existingSkills.add(n), this.agentDirSkills.add(n));
+				if (existsSync(own)) for (const n of readdirSync(own)) this.existingSkills.add(n), this.agentDirSkills.add(n);
 				const shared = join(homedir(), ".agents", "skills");
 				if (existsSync(shared)) for (const n of readdirSync(shared)) this.existingSkills.add(n);
 			});
@@ -301,7 +307,11 @@ export class Job {
 				harness: start,
 				markers,
 				check: (tree, notes) =>
-					Effect.zipWith(checkScripts(tree), this.validateTree(tree), (scriptErrs, treeErrs) => [...treeErrs, ...scriptErrs, ...(checkNotes?.(notes, tree) ?? [])]),
+					Effect.zipWith(checkScripts(tree), this.validateTree(tree), (scriptErrs, treeErrs) => [
+						...treeErrs,
+						...scriptErrs,
+						...(checkNotes?.(notes, tree) ?? []),
+					]),
 			});
 		});
 	}
@@ -333,7 +343,10 @@ export class Job {
 
 	/** The candidates' files, each under `<prefix>/<candidate id>/`. */
 	private candidatesUnder(prefix: string, task: Task, cands: Candidate[]): Effect.Effect<Tree, FsError> {
-		return Effect.map(Effect.forEach(cands, (c) => Effect.map(this.candidateFiles(task, c), (f) => under(`${prefix}/${c.id}`, f))), (trees) => Object.assign({}, ...trees));
+		return Effect.map(
+			Effect.forEach(cands, (c) => Effect.map(this.candidateFiles(task, c), (f) => under(`${prefix}/${c.id}`, f))),
+			(trees) => Object.assign({}, ...trees),
+		);
 	}
 
 	// ------------------------------------------------------------ task-level recursion (k = 1)
@@ -343,14 +356,28 @@ export class Job {
 	 * `opts.library` null is the paper's w/o-library ablation: editors see an empty library and
 	 * nothing is written. `opts.write` false freezes the library (held-out measurement).
 	 */
-	trainTask(task: Task, opts: TrainOpts = { library: this.lib, write: true }): Effect.Effect<TaskSummary, Improver.LeakDetected | FsError, ChildProcessSpawner> {
+	trainTask(
+		task: Task,
+		opts: TrainOpts = { library: this.lib, write: true },
+	): Effect.Effect<TaskSummary, Improver.LeakDetected | FsError, ChildProcessSpawner> {
 		return Effect.gen({ self: this }, function* () {
 			const H = this.d.owned;
 			const arm = opts.arm ?? "";
 			const lib = opts.library;
 			const scope = join("tasks", task.id, arm || "train");
 			const st = (s: Stage, detail: string) => this.d.stage?.(s, detail);
-			const base: TaskSummary = { task: task.id, title: task.title, adoptedChanged: false, adopted: H, notes: {}, library: false, provenance: {}, used: [], revised: [], retired: [] };
+			const base: TaskSummary = {
+				task: task.id,
+				title: task.title,
+				adoptedChanged: false,
+				adopted: H,
+				notes: {},
+				library: false,
+				provenance: {},
+				used: [],
+				revised: [],
+				retired: [],
+			};
 			st("reference", "replaying the task with your pi as it is");
 			const ref = yield* this.execute(task, H, "ref1"); // shared by every arm: same harness, same task
 			for (const s of ref.system.skills) if (!skillNames(H).includes(s)) this.existingSkills.add(s);
@@ -363,7 +390,10 @@ export class Job {
 			const entries = lib ? yield* lib.entries() : [];
 			const visible = entries.filter((x) => x !== task.id).length;
 			const editors = `${PROPOSERS.length} editors`;
-			st("propose", visible ? `${editors} study the run and ${visible} library entr${visible === 1 ? "y" : "ies"}` : `${editors} study the run and propose changes`);
+			st(
+				"propose",
+				visible ? `${editors} study the run and ${visible} library entr${visible === 1 ? "y" : "ies"}` : `${editors} study the run and propose changes`,
+			);
 			const source = (dst: string) => task.sourceForEditors(dst);
 			const context = yield* this.baseContext(task, ["ref1"], lib);
 			const proposals = yield* Effect.forEach(
@@ -415,7 +445,11 @@ export class Job {
 						base: H,
 						candidates: cands.map((c) => c.r.tree),
 						adopted,
-						citations: citations(entries, proposals.map((r) => r.notes), comp.notes),
+						citations: citations(
+							entries,
+							proposals.map((r) => r.notes),
+							comp.notes,
+						),
 					})
 				: { used: [], provenance: {} };
 			const used = reuse.used;
@@ -428,13 +462,20 @@ export class Job {
 				st("check", "running the merged fix once, to see it work as a whole");
 				yield* this.execute(task, adopted, finalLabel);
 			}
-			st("reflect", used.length ? `writing down lessons; re-checking ${used.length} reused entr${used.length === 1 ? "y" : "ies"}` : "writing down the lessons the runs support");
+			st(
+				"reflect",
+				used.length
+					? `writing down lessons; re-checking ${used.length} reused entr${used.length === 1 ? "y" : "ies"}`
+					: "writing down the lessons the runs support",
+			);
 			const refl = yield* this.reflect(task, cands, comp.notes, adopted, finalLabel, lib, used);
 			if (lib) {
 				const u = yield* lib.update({ job: this.id, task: task.id, used, rewrites: refl.rewrites, experience: refl.experience, adopted, names });
 				Object.assign(summary, { revised: u.revised, retired: u.retired, library: u.added });
 				yield* this.ledger({ stage: "library", task: task.id, used: used.map((x) => x.entry), revised: u.revised, retired: u.retired, added: u.added });
-				this.d.log(`[${task.id}] library: ${u.added ? "new entry" : "no new entry"}${u.revised.length ? `, revised ${u.revised.length}` : ""}${u.retired.length ? `, retired ${u.retired.length}` : ""}`);
+				this.d.log(
+					`[${task.id}] library: ${u.added ? "new entry" : "no new entry"}${u.revised.length ? `, revised ${u.revised.length}` : ""}${u.retired.length ? `, retired ${u.retired.length}` : ""}`,
+				);
 			}
 			return summary;
 		});
@@ -506,7 +547,8 @@ export class Job {
 		return Effect.gen({ self: this }, function* () {
 			this.d.stage?.("merge", "merging the lessons into one change for your pi");
 			const entries = yield* this.lib.entries();
-			if (!entries.length) return { tree: this.d.owned, notes: "KEEP_BASE -> the library has no supported lessons yet", outputs: {}, cost: 0, validator: [], fellBack: false };
+			if (!entries.length)
+				return { tree: this.d.owned, notes: "KEEP_BASE -> the library has no supported lessons yet", outputs: {}, cost: 0, validator: [], fellBack: false };
 			return yield* this.editor(
 				"consolidate",
 				"consolidate",
@@ -522,12 +564,15 @@ export class Job {
 
 	/** Changed files in the real config since `before` (sessions and our own state excluded). */
 	configChanges(before: Record<string, string>): Effect.Effect<string[], FsError> {
-		return Effect.map(configHash(this.d.paths.agentDir), (after) => [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((k) => before[k] !== after[k]).sort());
+		return Effect.map(configHash(this.d.paths.agentDir), (after) =>
+			[...new Set([...Object.keys(before), ...Object.keys(after)])].filter((k) => before[k] !== after[k]).sort(),
+		);
 	}
 }
 
 const VERBS = new Set(["kept", "merged", "generalized", "dropped"]);
-const HEDGE = /\b(plausible|untested|unsupported|unverified|speculative|without (?:a |any )?(?:rollout )?contrast|no (?:rollout )?contrast|not (?:yet )?(?:tested|exercised|observed))\b/i;
+const HEDGE =
+	/\b(plausible|untested|unsupported|unverified|speculative|without (?:a |any )?(?:rollout )?contrast|no (?:rollout )?contrast|not (?:yet )?(?:tested|exercised|observed))\b/i;
 
 /**
  * Evidence gate for the consolidator: every component that survives must cite the library
@@ -535,7 +580,10 @@ const HEDGE = /\b(plausible|untested|unsupported|unverified|speculative|without 
  */
 export function checkConsolidateNotes(notes: string, entries: string[]): string[] {
 	const errs: string[] = [];
-	const lines = notes.split("\n").map((l) => l.replace(/^[\s>*`-]+/, "").trim()).filter((l) => /^[A-Za-z_]+\s*->/.test(l));
+	const lines = notes
+		.split("\n")
+		.map((l) => l.replace(/^[\s>*`-]+/, "").trim())
+		.filter((l) => /^[A-Za-z_]+\s*->/.test(l));
 	if (!lines.length) return ["<notes> has no decision lines (`kept|merged|generalized|dropped -> <component> -> <evidence>`)"];
 	for (const l of lines) {
 		const verb = l.split(/\s*->/)[0].toLowerCase();
@@ -546,7 +594,9 @@ export function checkConsolidateNotes(notes: string, entries: string[]): string[
 		}
 		if (verb === "dropped") continue;
 		if (!entries.some((e) => l.includes(e)))
-			errs.push(`notes: "${l.slice(0, 120)}" cites no library entry (${entries.join(", ")}); drop the component or cite the entry whose rollout contrast supports it`);
+			errs.push(
+				`notes: "${l.slice(0, 120)}" cites no library entry (${entries.join(", ")}); drop the component or cite the entry whose rollout contrast supports it`,
+			);
 		const h = HEDGE.exec(l);
 		if (h) errs.push(`notes: "${l.slice(0, 120)}" keeps a component described as "${h[0]}"; unsupported components must be dropped`);
 	}

@@ -49,7 +49,11 @@ export function treesEqual(a: Tree, b: Tree): boolean {
 }
 
 export function treeHash(t: Tree): string {
-	return JSON.stringify(Object.keys(t).sort().map((k) => [k, t[k]]));
+	return JSON.stringify(
+		Object.keys(t)
+			.sort()
+			.map((k) => [k, t[k]]),
+	);
 }
 
 /** Unified diff of two trees (own LCS line diff, 3 lines of context). */
@@ -91,8 +95,7 @@ function lineOps(a: string[], b: string[]): Op[] {
 		const n = A.length;
 		const m = B.length;
 		const L: Uint32Array[] = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
-		for (let i = n - 1; i >= 0; i--)
-			for (let j = m - 1; j >= 0; j--) L[i][j] = A[i] === B[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+		for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) L[i][j] = A[i] === B[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
 		let i = 0;
 		let j = 0;
 		while (i < n && j < m) {

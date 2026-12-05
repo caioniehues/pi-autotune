@@ -100,6 +100,6 @@ function descendants(root: number): number[] {
 	}
 	const out: number[] = [];
 	const stack = [root];
-	while (stack.length) for (const k of kids.get(stack.pop()!) ?? []) (out.push(k), stack.push(k));
+	while (stack.length) for (const k of kids.get(stack.pop()!) ?? []) out.push(k), stack.push(k);
 	return out;
 }
