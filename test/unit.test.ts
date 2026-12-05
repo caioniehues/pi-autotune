@@ -692,3 +692,11 @@ test("runPi refuses to nest deeper than a real chain, so a pi command that start
 		delete process.env[DEPTH_ENV];
 	}
 });
+
+test("tests make temp folders only through test/tmp.ts, which removes them", () => {
+	const dir = import.meta.dirname;
+	// The character classes keep this test from matching its own source.
+	const direct = /\bmkdte[m]p(Sync)?\(|\btmpdi[r]\(\)/;
+	const offenders = readdirSync(dir).filter((f) => /\.(ts|mjs)$/.test(f) && f !== "tmp.ts" && direct.test(readFileSync(join(dir, f), "utf8")));
+	assert.deepEqual(offenders, [], "use tempDirs() from test/tmp.ts: folders made directly in the temp dir are never removed");
+});
