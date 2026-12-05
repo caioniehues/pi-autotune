@@ -207,6 +207,21 @@ test("overlay conflicts: files and skill folders the overlay did not install", (
 	const ov = { "APPEND_SYSTEM.md": "rule", "extensions/mine.ts": "e", "skills/mine/SKILL.md": "s", "skills/new/SKILL.md": "n" };
 	assert.deepEqual(conflicts(d, ov, {}), ["extensions/mine.ts", "skills/mine"], "a skill folder conflicts as a whole, APPEND_SYSTEM.md never");
 	assert.deepEqual(conflicts(d, ov, { "extensions/mine.ts": "old", "skills/mine/SKILL.md": "old" }), [], "what the old overlay installed is replaced");
+	assert.throws(() => applyOverlay(d, ov), { message: "overlay would overwrite existing files: extensions/mine.ts, skills/mine" });
+	applyOverlay(d, { "APPEND_SYSTEM.md": " \n" });
+	assert.equal(readFileSync(join(d, "APPEND_SYSTEM.md"), "utf8"), "Mine.\n", "a blank block is not added");
+	applyOverlay(d, { "APPEND_SYSTEM.md": "\n rule \n\n" });
+	assert.equal(readFileSync(join(d, "APPEND_SYSTEM.md"), "utf8"), `Mine.\n\n${BEGIN}\nrule\n${END}\n`);
+	const blank = tmp();
+	writeFileSync(join(blank, "APPEND_SYSTEM.md"), "\n");
+	applyOverlay(blank, { "APPEND_SYSTEM.md": "rule" });
+	assert.equal(readFileSync(join(blank, "APPEND_SYSTEM.md"), "utf8"), `${BEGIN}\nrule\n${END}\n`, "a blank file gets only the block");
+	const none = tmp();
+	mkdirSync(join(none, "extensions", "skills", "z"), { recursive: true });
+	writeFileSync(join(none, "extensions", "skills", "z", "a.ts"), "x");
+	assert.deepEqual(conflicts(none, { "extensions/skills/z/a.ts": "y" }, {}), ["extensions/skills/z/a.ts"], "only a top-level skills/ folder is a skill");
+	applyOverlay(none, { "APPEND_SYSTEM.md": "rule" });
+	assert.equal(readFileSync(join(none, "APPEND_SYSTEM.md"), "utf8"), `${BEGIN}\nrule\n${END}\n`, "a missing file gets only the block");
 });
 
 test("install refuses an overlay that clashes with the user's files and changes nothing", () => {
@@ -216,8 +231,11 @@ test("install refuses an overlay that clashes with the user's files and changes 
 	install(p, { "APPEND_SYSTEM.md": "Use the `one` skill when 1.", "skills/one/SKILL.md": skill("one") }, "j1");
 	mkdirSync(join(agent, "extensions"));
 	writeFileSync(join(agent, "extensions", "guard.ts"), "// the user's own\n");
+	writeFileSync(join(agent, "extensions", "audit.ts"), "// the user's own\n");
 	const before = { append: readFileSync(join(agent, "APPEND_SYSTEM.md"), "utf8"), installed: readFileSync(join(p.state, "installed.json"), "utf8"), backups: readdirSync(join(p.state, "backups")) };
-	assert.throws(() => install(p, { "APPEND_SYSTEM.md": "Two.", "skills/two/SKILL.md": skill("two"), "extensions/guard.ts": "// ours\n" }, "j2"), /already has extensions\/guard\.ts.*Nothing was changed/);
+	assert.throws(() => install(p, { "APPEND_SYSTEM.md": "Two.", "skills/two/SKILL.md": skill("two"), "extensions/guard.ts": "// ours\n", "extensions/audit.ts": "// ours\n" }, "j2"), {
+		message: "Not applied: your pi already has extensions/audit.ts, extensions/guard.ts, which /learn did not install. Nothing was changed.",
+	});
 	assert.equal(readFileSync(join(agent, "APPEND_SYSTEM.md"), "utf8"), before.append);
 	assert.equal(readFileSync(join(p.state, "installed.json"), "utf8"), before.installed);
 	assert.deepEqual(readdirSync(join(p.state, "backups")), before.backups, "no backup was taken");
@@ -433,6 +451,8 @@ test("readSession follows the active branch; edits from a branch left with /tree
 	assert.ok(!r.trajectory.includes("abandoned") && r.trajectory.includes("the real follow-up"), r.trajectory);
 	assert.deepEqual(r.writes, ["a.py"]);
 	assert.deepEqual(r.edits, [{ path: "a.py", edits: [{ oldText: "x", newText: "z" }] }], "the abandoned edit changed the file, so the start state must undo it");
+	writeFileSync(f, "");
+	assert.deepEqual(readSession(f).prompts, [], "an empty file has nothing to learn");
 });
 
 test("readSession: prompts in order, main model, edits and writes", () => {

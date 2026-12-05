@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // A deterministic stand-in for `pi --mode json`, for testing the engine without models.
 // It plays every role from the prompt it gets and emits pi-shaped JSON events.
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const prompt = process.argv[process.argv.length - 1];
@@ -23,6 +24,24 @@ const SKILL = "---\nname: verify-run\ndescription: when a script must be checked
 const TRIGGER = "Use the `verify-run` skill when you deliver a script: run it before claiming it works.";
 const ctx = join(cwd, "context");
 const libEntries = () => (existsSync(join(ctx, "library")) ? readdirSync(join(ctx, "library")).filter((e) => existsSync(join(ctx, "library", e, "EXPERIENCE.md"))) : []);
+
+// FAKE_PI_DUMP=<dir>: record what each improver session got (its prompt and a manifest of context/), for comparing versions.
+const role = ["INVARIANT editor", "DOMAIN editor", "COMPOSER", "EXPERIENCE REFLECTOR", "CONSOLIDATOR"].find((r) => prompt.includes(r));
+if (process.env.FAKE_PI_DUMP && role) {
+	const files = [];
+	const walk = (d, rel) => {
+		for (const n of readdirSync(d).sort()) {
+			const p = join(d, n);
+			if (statSync(p).isDirectory()) {
+				files.push(`${rel}${n}/`);
+				walk(p, `${rel}${n}/`);
+			} else files.push(`${rel}${n} ${createHash("sha256").update(readFileSync(p)).digest("hex").slice(0, 16)}`);
+		}
+	};
+	if (existsSync(ctx)) walk(ctx, "context/");
+	const key = createHash("sha256").update(read(join(ctx, "task.md")) || read(join(ctx, "record", "task.md"))).digest("hex").slice(0, 8);
+	write(join(process.env.FAKE_PI_DUMP, `${role.split(" ")[0].toLowerCase()}-${key}.txt`), `${prompt}\n\n===== context\n${files.join("\n")}\n`);
+}
 
 if (prompt.includes("INVARIANT editor")) {
 	const h = join(ctx, "harness");

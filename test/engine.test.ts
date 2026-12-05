@@ -11,6 +11,7 @@ import { containment, domainOf, Library, provenance, retiredReason } from "../sr
 import * as Limiter from "../src/proxy.ts";
 import { AppLayer, type AppServices } from "../src/runtime.ts";
 import { loadFolderTasks } from "../src/tasks.ts";
+import type { Tree } from "../src/tree.ts";
 import { ablateLibrary } from "../src/verify.ts";
 import { tempDirs } from "./tmp.ts";
 
@@ -76,6 +77,21 @@ test("library units: containment, provenance, domain, reuse assessment, update a
 	assert.deepEqual(reuse.provenance, { e1: 1 });
 	assert.deepEqual(lib.assessReuse({ task: "t3", base: {}, candidates: [copied], adopted: {}, editorNotes: [], composeNotes: "" }).used, [{ entry: "e1", cited: false, containment: 1, kept: false }], "material that did not reach the adopted harness was not kept");
 	assert.deepEqual(lib.assessReuse({ task: "e1", base: {}, candidates: [copied], adopted: copied, editorNotes: ["e1"], composeNotes: "" }).used, [], "a task never assesses its own entry");
+	// Kept: material from the entry is at least REUSE_MIN of the adopted harness, or the composer kept what it cited.
+	const own = (n: number) => Array.from({ length: n }, (_, i) => `A new line of our own, number ${i}.`);
+	const fifth = { "skills/b/SKILL.md": ["Run the program on a real input first.", ...own(4)].join("\n") };
+	const kept = (adopted: Tree, composeNotes: string, editorNotes = ["reused e1"]) =>
+		lib.assessReuse({ task: "t4", base: {}, candidates: [adopted], adopted, editorNotes, composeNotes }).used.map((u) => u.kept);
+	assert.deepEqual(kept(fifth, ""), [true], "exactly REUSE_MIN of the new lines came from the entry");
+	assert.deepEqual(kept(fifth, "", ["nothing cited"]), [true], "an entry is used when exactly REUSE_MIN of a candidate came from it, cited or not");
+	const mine = { "x.md": own(5).join("\n") };
+	assert.deepEqual(kept(mine, ""), [false], "cited, changed, but nothing taken and not kept by the composer");
+	assert.deepEqual(kept(mine, "kept -> skill from e1"), [true]);
+	assert.deepEqual(kept(mine, "  - kept -> skill from e1"), [true]);
+	assert.deepEqual(kept(mine, "kept -> skill from e1\nkept -> another line"), [true], "kept lines stay separate");
+	assert.deepEqual(kept(mine, "dropped -> e1, not kept"), [false], "only a line that starts with kept or revised counts");
+	assert.deepEqual(kept(mine, "kept -> skill", ["see e1", "more"]), [false], "notes are separate lines when cited");
+	assert.deepEqual(lib.assessReuse({ task: "t4", base: {}, candidates: [mine], adopted: mine, editorNotes: ["e10"], composeNotes: "" }).used, [], "an entry neither cited nor taken from is not used");
 	// Rewrites that wipe the entry, leave it unchanged, or drop its lessons are ignored.
 	const ignored = lib.update({ job: "j", task: "t2", used: reuse.used, rewrites: { e1: "" }, experience: null, adopted: {}, names: [] });
 	assert.deepEqual(ignored.revised, []);
@@ -85,11 +101,14 @@ test("library units: containment, provenance, domain, reuse assessment, update a
 	const revised = lib.update({ job: "j", task: "t2", used: [], rewrites: { e1: `${exp}\n## History\n- t2 confirmed it\n` }, experience: null, adopted: {}, names: [] });
 	assert.deepEqual(revised, { revised: ["e1"], retired: [], added: false });
 	assert.ok(existsSync(join(lib.dir, "e1", "EXPERIENCE.v1.md")), "the old text is kept");
+	assert.equal(lib.stats("e1").revisions.at(-1)?.summary, "revised with this task's evidence");
+	assert.deepEqual(lib.update({ job: "j", task: "t2", used: [], rewrites: { e1: "## Domain\nx\n\n##  Lessons\n1. spaced heading\n" }, experience: null, adopted: {}, names: [] }).revised, ["e1"], "a Lessons heading may have extra spaces");
 	const retired = lib.update({ job: "j", task: "t3", used: [], rewrites: { e1: `${exp}\n## Status\nretired: superseded\n` }, experience: null, adopted: {}, names: [] });
 	assert.deepEqual(retired, { revised: ["e1"], retired: ["e1"], added: false });
 	assert.deepEqual(lib.entries(), []);
 	assert.ok(existsSync(join(lib.dir, "_archive", "e1", "EXPERIENCE.md")), "retired entries are archived, not deleted");
 	assert.equal(lib.stats("_archive/e1").retiredReason, "superseded");
+	assert.equal(lib.stats("_archive/e1").revisions.at(-1)?.summary, "retired: superseded");
 });
 
 test("harnessing-level recursion end to end: discover, store, reuse, revise, retire, ablate", async () => {
