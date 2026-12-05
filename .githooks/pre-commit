@@ -12,7 +12,7 @@ ln -s "$root/node_modules" "$dir/node_modules"
 # Git exports GIT_INDEX_FILE and others to hooks; the tests run git in their own folders.
 for v in $(env | sed -n 's/^\(GIT_[A-Za-z_]*\)=.*/\1/p'); do unset "$v"; done
 cd "$dir"
-if ! npx tsc --noEmit >"$dir/.typecheck.log" 2>&1; then
+if ! npm run typecheck >"$dir/.typecheck.log" 2>&1; then
 	echo "pre-commit: typecheck failed on the staged files:" >&2
 	tail -30 "$dir/.typecheck.log" >&2
 	exit 1

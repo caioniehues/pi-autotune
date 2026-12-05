@@ -25,13 +25,14 @@
   },
   "scripts": {
     "test": "node --test test/*.test.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && effect-language-service diagnostics --project tsconfig.json --format text --severity error,warning"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*"
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.8.0",
+    "@effect/language-service": "^0.87.5",
     "@types/node": "^24.0.0",
     "fast-check": "^4.11.0",
     "typescript": "^5.9.0"
