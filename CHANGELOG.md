@@ -5,6 +5,10 @@
 - `/learn stop` stops at once: it kills the job's running pi processes, including
   children that escaped their process group. Quitting pi stops a running job the same way.
 - Built on Effect v4 (`effect`, `@effect/platform-node`): the first runtime dependencies.
+- Applying a change that would replace your own files (for example an extension with the
+  same name) is refused before anything is written, and the message names the files.
+  Before, the apply stopped halfway. Editors now also get this check, so such a change is
+  not proposed.
 
 ## [0.1.0] - 2026-11-19
 

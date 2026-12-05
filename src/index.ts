@@ -315,10 +315,13 @@ export default function (pi: ExtensionAPI) {
 					`${countChanges(owned, proposed)}. The diff and the evidence are in the report above.\nA backup is kept: "/learn undo" restores it.`,
 				),
 			);
-			if (yes) {
+			if (!yes) return say("Not applied. The proposal stays in the report.");
+			try {
 				install(o.paths, proposed, o.jobId);
 				say("Applied. Run /reload (or start a new session) to load it. /learn undo reverts.");
-			} else say("Not applied. The proposal stays in the report.");
+			} catch (e) {
+				say(errorMessage(e), "error");
+			}
 		}).pipe(
 			Effect.onExit((exit) =>
 				Effect.sync(() => {

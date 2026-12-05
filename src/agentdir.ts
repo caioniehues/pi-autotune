@@ -53,18 +53,36 @@ export function stripOwned(dir: string, owned: Tree): void {
 	for (const s of skillDirs) rmrf(join(dir, "skills", s));
 }
 
+/**
+ * Overlay paths that cannot be placed in `dir`: a file, or a skill folder, that is already
+ * there and is not part of `owned` (which is removed first). APPEND_SYSTEM.md is merged into,
+ * so it never conflicts. Skill folders are reported as `skills/<name>`.
+ */
+export function conflicts(dir: string, overlay: Tree, owned: Tree): string[] {
+	const skillOf = (rel: string) => /^skills\/([^/]+)\//.exec(rel)?.[1];
+	const ownedSkills = new Set(Object.keys(owned).map(skillOf));
+	const out = new Set<string>();
+	for (const rel of Object.keys(overlay)) {
+		if (rel === "APPEND_SYSTEM.md") continue;
+		const skill = skillOf(rel);
+		const unit = skill ? `skills/${skill}` : rel;
+		const replaced = skill ? ownedSkills.has(skill) : rel in owned;
+		if (!replaced && existsSync(join(dir, unit))) out.add(unit);
+	}
+	return [...out].sort();
+}
+
 /** Add an overlay exactly as a real install would: APPEND_SYSTEM.md gets a marked block. */
 export function applyOverlay(dir: string, overlay: Tree): void {
+	const clash = conflicts(dir, overlay, {});
+	if (clash.length) throw new Error(`overlay would overwrite existing files: ${clash.join(", ")}`);
 	for (const [rel, text] of Object.entries(overlay)) {
 		if (rel === "APPEND_SYSTEM.md") {
 			if (!text.trim()) continue;
 			const p = join(dir, rel);
 			const cur = existsSync(p) ? readFileSync(p, "utf8") : "";
 			writeFileSync(p, `${cur.trim() ? `${cur.trimEnd()}\n\n` : ""}${BEGIN}\n${text.trim()}\n${END}\n`);
-		} else {
-			if (existsSync(join(dir, rel))) throw new Error(`overlay would overwrite an existing file: ${rel}`);
-			writeTree({ [rel]: text }, dir);
-		}
+		} else writeTree({ [rel]: text }, dir);
 	}
 }
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { homedir, tmpdir } from "node:os";
@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { Effect, Fiber, type Scope } from "effect";
-import { applyOverlay, BEGIN, END, routeModels, stripOwned } from "../src/agentdir.ts";
+import { applyOverlay, BEGIN, conflicts, END, routeModels, stripOwned } from "../src/agentdir.ts";
 import { parseArgs } from "../src/args.ts";
 import { renderProgress } from "../src/widget.ts";
 import { rankModels, renderPicker } from "../src/picker.ts";
@@ -194,6 +194,34 @@ test("overlay apply/strip round trip keeps the user's own APPEND_SYSTEM.md text"
 	stripOwned(d, ov);
 	assert.equal(readFileSync(join(d, "APPEND_SYSTEM.md"), "utf8"), "My own rule.\n");
 	assert.ok(!existsSync(join(d, "skills", "x-y")));
+});
+
+test("overlay conflicts: files and skill folders the overlay did not install", () => {
+	const d = tmp();
+	mkdirSync(join(d, "extensions"));
+	writeFileSync(join(d, "extensions", "mine.ts"), "export default () => {};\n");
+	mkdirSync(join(d, "skills", "mine"), { recursive: true });
+	writeFileSync(join(d, "skills", "mine", "notes.md"), "x");
+	writeFileSync(join(d, "APPEND_SYSTEM.md"), "Mine.\n");
+	const ov = { "APPEND_SYSTEM.md": "rule", "extensions/mine.ts": "e", "skills/mine/SKILL.md": "s", "skills/new/SKILL.md": "n" };
+	assert.deepEqual(conflicts(d, ov, {}), ["extensions/mine.ts", "skills/mine"], "a skill folder conflicts as a whole, APPEND_SYSTEM.md never");
+	assert.deepEqual(conflicts(d, ov, { "extensions/mine.ts": "old", "skills/mine/SKILL.md": "old" }), [], "what the old overlay installed is replaced");
+});
+
+test("install refuses an overlay that clashes with the user's files and changes nothing", () => {
+	const agent = tmp();
+	const p: Paths = { agentDir: agent, state: join(agent, "pi-autotune"), work: tmp() };
+	writeFileSync(join(agent, "APPEND_SYSTEM.md"), "Mine.\n");
+	install(p, { "APPEND_SYSTEM.md": "Use the `one` skill when 1.", "skills/one/SKILL.md": skill("one") }, "j1");
+	mkdirSync(join(agent, "extensions"));
+	writeFileSync(join(agent, "extensions", "guard.ts"), "// the user's own\n");
+	const before = { append: readFileSync(join(agent, "APPEND_SYSTEM.md"), "utf8"), installed: readFileSync(join(p.state, "installed.json"), "utf8"), backups: readdirSync(join(p.state, "backups")) };
+	assert.throws(() => install(p, { "APPEND_SYSTEM.md": "Two.", "skills/two/SKILL.md": skill("two"), "extensions/guard.ts": "// ours\n" }, "j2"), /already has extensions\/guard\.ts.*Nothing was changed/);
+	assert.equal(readFileSync(join(agent, "APPEND_SYSTEM.md"), "utf8"), before.append);
+	assert.equal(readFileSync(join(p.state, "installed.json"), "utf8"), before.installed);
+	assert.deepEqual(readdirSync(join(p.state, "backups")), before.backups, "no backup was taken");
+	assert.ok(existsSync(join(agent, "skills", "one", "SKILL.md")) && !existsSync(join(agent, "skills", "two")));
+	assert.equal(readFileSync(join(agent, "extensions", "guard.ts"), "utf8"), "// the user's own\n");
 });
 
 test("install and undo: backup restores files; later user edits outside the block survive", () => {

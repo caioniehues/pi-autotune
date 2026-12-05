@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join, normalize, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Effect, Semaphore } from "effect";
 import type { ChildProcessSpawner } from "effect/process/ChildProcessSpawner";
-import { configHash, makeProbeAgent, type Route, routeModels, snapshot } from "./agentdir.ts";
+import { configHash, conflicts, makeProbeAgent, type Route, routeModels, snapshot } from "./agentdir.ts";
 import type { Config, Paths } from "./config.ts";
 import { leakHits } from "./events.ts";
 import * as Improver from "./improver.ts";
@@ -242,7 +242,11 @@ export class Job {
 	}
 
 	private validateTree(tree: Tree): string[] {
-		return validate(tree, { forbidden: this.forbidden, existingSkills: this.existingSkills, alwaysOnMax: this.d.config.alwaysOnMax });
+		return [
+			...validate(tree, { forbidden: this.forbidden, existingSkills: this.existingSkills, alwaysOnMax: this.d.config.alwaysOnMax }),
+			// The snapshot holds the user's config without the owned overlay.
+			...conflicts(this.snap, tree, {}).map((rel) => `${rel}: the user's pi already has this, so the overlay cannot add it; choose another name`),
+		];
 	}
 
 	/** One editor session: edits `start` in place at `context/harness/`, with one validator retry. */

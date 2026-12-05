@@ -1,6 +1,6 @@
 import { copyFileSync, existsSync, readdirSync, rmdirSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { applyOverlay, stripOwned } from "./agentdir.ts";
+import { applyOverlay, conflicts, stripOwned } from "./agentdir.ts";
 import { type Installed, loadInstalled, type Paths } from "./config.ts";
 import type { Tree } from "./tree.ts";
 import { mkdirp, readJson, rmrf, stamp, writeJson } from "./util.ts";
@@ -18,9 +18,14 @@ function touchedPaths(...trees: Tree[]): string[] {
 	return [...s].sort();
 }
 
-/** Replace what was applied before with `overlay`. Everything touched is backed up first. */
+/**
+ * Replace what was applied before with `overlay`. Everything touched is backed up first.
+ * Throws, before it changes anything, when the overlay would replace files /learn did not install.
+ */
 export function install(p: Paths, overlay: Tree, job: string): Installed {
 	const prev = loadInstalled(p);
+	const clash = conflicts(p.agentDir, overlay, prev?.overlay ?? {});
+	if (clash.length) throw new Error(`Not applied: your pi already has ${clash.join(", ")}, which /learn did not install. Nothing was changed.`);
 	let backup = join(p.state, "backups", stamp());
 	for (let i = 2; existsSync(backup); i++) backup = join(p.state, "backups", `${stamp()}-${i}`);
 	const manifest: BackupManifest = { created: new Date().toISOString(), files: {}, previous: prev };
