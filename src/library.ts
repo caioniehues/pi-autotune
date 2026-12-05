@@ -233,7 +233,7 @@ export class Library {
 		const result: UpdateResult = { revised: [], retired: [], added: false };
 		for (const [e, text] of Object.entries(o.rewrites)) {
 			const why = retiredReason(text);
-			if (!text.trim() || text === this.experience(e) || !(/^##\s*Lessons/im.test(text) || why)) continue;
+			if (text === this.experience(e) || !(/^##\s*Lessons/im.test(text) || why)) continue;
 			this.revise(e, text, o.job, o.task, why ? `retired: ${why}` : "revised with this task's evidence");
 			result.revised.push(e);
 			if (why) {

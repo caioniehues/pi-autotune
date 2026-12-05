@@ -147,5 +147,8 @@ export function parseEvents(jsonl: string): RunStats {
  * as `healthcheck.py` does not trip the marker `check.py`.
  */
 export function leakHits(text: string, markers: string[]): string[] {
-	return markers.filter((mk) => new RegExp(`(?<![\\w.-])${escapeRe(mk)}(?![\\w-])`).test(text));
+	return markers.filter((mk) => markerPattern(mk).test(text));
 }
+
+/** A marker as a whole name: not preceded by a word character, `.` or `-`, not followed by a word character or `-`. */
+export const markerPattern = (marker: string, flags = "") => new RegExp(`(?<![\\w.-])${escapeRe(marker)}(?![\\w-])`, flags);

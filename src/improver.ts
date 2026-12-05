@@ -1,9 +1,9 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { Effect, Schema, type Semaphore } from "effect";
 import type { ChildProcessSpawner } from "effect/process/ChildProcessSpawner";
 import { makeEditorAgent } from "./agentdir.ts";
-import { leakHits } from "./events.ts";
+import { markerPattern } from "./events.ts";
 import { runPi } from "./pi.ts";
 import { readTree, type Tree, writeTree } from "./tree.ts";
 import { mkdirp, readJsonAs, rmrf, writeJson, writeText } from "./util.ts";
@@ -77,6 +77,41 @@ const FLAGS = ["-na", "-nc", "--no-mcp", "-ne", "-ns", "-np"];
 
 const notesOf = (text: string) => (/<notes>([\s\S]*?)<\/notes>/.exec(text)?.[1] ?? text).trim();
 
+/** Bytes of a file read and searched at once. */
+export const LEAK_WINDOW = 16 * 2 ** 20;
+
+/**
+ * The markers a file mentions, by the rules of `leakHits`, for a file of any size. The file is
+ * read in windows as latin1 (one character per byte), with the markers encoded the same way.
+ * Each window also reads the byte before it and enough bytes after it for the boundary checks,
+ * and counts only the matches that start inside it.
+ */
+function fileHits(path: string, markers: string[]): string[] {
+	const keys = markers.map((m) => Buffer.from(m).toString("latin1"));
+	const patterns = keys.map((k) => markerPattern(k, "g"));
+	const reach = Math.max(...keys.map((k) => k.length)) + 1;
+	const size = statSync(path).size;
+	const found = new Set<number>();
+	const buf = Buffer.alloc(1 + LEAK_WINDOW + reach);
+	const fd = openSync(path, "r");
+	try {
+		for (let start = 0; start < size; start += LEAK_WINDOW) {
+			const from = Math.max(0, start - 1);
+			const text = buf.toString("latin1", 0, readSync(fd, buf, 0, start - from + LEAK_WINDOW + reach, from));
+			patterns.forEach((re, i) => {
+				for (const m of text.matchAll(re))
+					if (from + m.index >= start && from + m.index < start + LEAK_WINDOW) {
+						found.add(i);
+						break;
+					}
+			});
+		}
+	} finally {
+		closeSync(fd);
+	}
+	return markers.filter((_, i) => found.has(i));
+}
+
 /** The first file under `root` that mentions a marker. */
 function findLeak(root: string, markers: string[]): LeakDetected | null {
 	if (!markers.length) return null;
@@ -85,8 +120,8 @@ function findLeak(root: string, markers: string[]): LeakDetected | null {
 		if (statSync(p).isDirectory()) {
 			const found = findLeak(p, markers);
 			if (found) return found;
-		} else if (statSync(p).size < 5_000_000) {
-			const hits = leakHits(readFileSync(p, "utf8"), markers);
+		} else {
+			const hits = fileHits(p, markers);
 			if (hits.length) return new LeakDetected({ hits, path: p });
 		}
 	}

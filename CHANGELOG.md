@@ -12,6 +12,8 @@
 - After `/tree`, `/learn` learns from the conversation on the active branch only. Edits made
   on a branch you left are still undone when the folder's starting state is rebuilt,
   because they changed the files.
+- The check for grader material now reads every file in a model's workspace. Before, it
+  skipped files of 5 MB or more.
 
 ## [0.1.0] - 2026-11-19
 

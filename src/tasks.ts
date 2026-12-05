@@ -197,11 +197,10 @@ const decodeWriteArgs = Schema.decodeUnknownOption(WriteArgs);
  * The entries of the active branch, as pi loads a session: from the last entry back to the
  * root along `parentId`. Entries without ids (an older format) are all one branch.
  */
-function activeBranch<E extends { type?: string; id?: string; parentId?: string | null }>(entries: readonly E[]): Set<E> {
-	const tree = entries.filter((e) => e.type !== "session");
-	const leaf = tree.at(-1);
-	if (!leaf?.id) return new Set(tree);
-	const byId = new Map(tree.filter((e) => e.id).map((e) => [e.id, e]));
+function activeBranch<E extends { id?: string; parentId?: string | null }>(entries: readonly E[]): Set<E> {
+	const leaf = entries.at(-1);
+	if (!leaf?.id) return new Set(entries);
+	const byId = new Map(entries.map((e) => [e.id, e]));
 	const path = new Set<E>();
 	for (let e: E | undefined = leaf; e && !path.has(e); e = e.parentId ? byId.get(e.parentId) : undefined) path.add(e);
 	return path;
