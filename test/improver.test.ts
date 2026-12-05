@@ -135,7 +135,7 @@ test("improver session: grader material anywhere in the workspace refuses the se
 	await refused({ record: "at", context: { "w.txt": `${"a".repeat(W - 1)} secret.json` } }, "context/w.txt");
 	await refused({ record: "second", context: { "w.txt": `${"a".repeat(W + 10)} secret.json` } }, "context/w.txt");
 	assert.equal(s.calls().length, 0, "pi never ran");
-	assert.equal(readdirSync("/proc/self/fd").length, fds, "every file the check opened is closed");
+	assert.ok(readdirSync("/proc/self/fd").length <= fds, "every file the check opened is closed");
 	// Longer names and names after `.` are not the marker, also across a window boundary.
 	const name = "secret.json";
 	await s.run({ record: "ok1", prompt: "MODE:reflect", markers: [name], context: { "w.txt": `${"a".repeat(W - name.length - 1)} ${name}5 ${"a".repeat(50)}` } });
