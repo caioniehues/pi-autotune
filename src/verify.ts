@@ -1,7 +1,8 @@
 import { join } from "node:path";
 import { Effect, Schema } from "effect";
 import type { ChildProcessSpawner } from "effect/process/ChildProcessSpawner";
-import { type Job, type LeakDetected, readRunMeta, type RunMeta } from "./engine.ts";
+import { type Job, readRunMeta, type RunMeta } from "./engine.ts";
+import type { LeakDetected } from "./improver.ts";
 import type { Library } from "./library.ts";
 import { median, permTest, stratifiedPerm } from "./stats.ts";
 import { skillNames } from "./surface.ts";

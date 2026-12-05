@@ -32,6 +32,11 @@ export function writeTree(tree: Tree, dir: string): void {
 	}
 }
 
+/** The same files under `prefix/`. */
+export function under(prefix: string, tree: Tree): Tree {
+	return Object.fromEntries(Object.entries(tree).map(([rel, text]) => [`${prefix}/${rel}`, text]));
+}
+
 export function treesEqual(a: Tree, b: Tree): boolean {
 	const ka = Object.keys(a).sort();
 	const kb = Object.keys(b).sort();

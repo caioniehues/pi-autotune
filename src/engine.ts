@@ -1,31 +1,25 @@
-import { appendFileSync, cpSync, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { appendFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, normalize, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Effect, Schema, Semaphore } from "effect";
 import type { ChildProcessSpawner } from "effect/process/ChildProcessSpawner";
-import { configHash, makeEditorAgent, makeProbeAgent, type Route, routeModels, snapshot } from "./agentdir.ts";
+import { configHash, makeProbeAgent, type Route, routeModels, snapshot } from "./agentdir.ts";
 import type { Config, Paths } from "./config.ts";
 import { leakHits } from "./events.ts";
+import * as Improver from "./improver.ts";
 import { Library, provenance, retiredReason } from "./library.ts";
 import { type PiResult, runPi } from "./pi.ts";
 import type { Limiter } from "./proxy.ts";
 import { checkScripts, skillNames, validate } from "./surface.ts";
 import type { Score, Task } from "./tasks.ts";
-import { readTree, type Tree, treeDiff, treesEqual, writeTree } from "./tree.ts";
+import { type Tree, treeDiff, treesEqual, under } from "./tree.ts";
 import { mkdirp, readJson, readJsonAs, rmrf, writeJson, writeText } from "./util.ts";
 
 const PROMPTS = join(dirname(fileURLToPath(import.meta.url)), "..", "prompts");
 const prompt = (name: string) => readFileSync(join(PROMPTS, `${name}.md`), "utf8");
 
-const EDITOR_FLAGS = ["-na", "-nc", "--no-mcp", "-ne", "-ns", "-np"];
-
-/** Grader material reached a model's context; the session is refused. */
-export class LeakDetected extends Schema.TaggedError<LeakDetected>()("LeakDetected", { hits: Schema.Array(Schema.String), path: Schema.String }) {
-	override get message() {
-		return `LEAK: grader material ${JSON.stringify(this.hits)} in model context: ${this.path}`;
-	}
-}
+const EMPTY_INDEX = "# Library index\n\n(empty)\n";
 
 /** What one run measured, stored as runs/<label>/meta.json. */
 export const RunMeta = Schema.Struct({
@@ -55,12 +49,11 @@ export interface RunMeta extends Schema.Schema.Type<typeof RunMeta> {}
 /** A run's stored meta.json, or null when the run has not finished (or its file is unreadable). */
 export const readRunMeta = (path: string): RunMeta | null => readJsonAs(Schema.NullOr(RunMeta), path, null);
 
-export interface EditResult {
-	tree: Tree;
-	notes: string;
-	cost: number;
-	validator: string[][];
-	fellBack: boolean;
+/** An editor's changed overlay and the label of the run that probes it. */
+interface Candidate {
+	id: string;
+	r: Improver.Outcome;
+	probe: string;
 }
 
 export interface UsedEntry {
@@ -133,7 +126,23 @@ export class Job {
 		this.dir = join(d.paths.work, id);
 		this.snap = join(this.dir, "_snapshot");
 		this.lib = new Library(join(d.paths.state, "library"));
+		this.sessions = Improver.make({
+			jobDir: this.dir,
+			agentDir: d.paths.agentDir,
+			model: d.improver,
+			timeoutSec: d.config.editorTimeoutSec,
+			piCommand: d.config.piCommand,
+			route: (runId) => this.route(runId),
+			slot: this.slot(d.improver),
+			log: d.log,
+			ran: (spec, o) => {
+				this.editorCost += o.cost;
+				this.ledger({ stage: spec.harness ? "edit" : "reflect", record: spec.record, cost: o.cost, rejected: o.validator.map((a) => a.length), fellBack: o.fellBack });
+			},
+		});
 	}
+
+	private readonly sessions: ReturnType<typeof Improver.make>;
 
 	/** The persistent experience library R (shared by every /learn). */
 	readonly lib: Library;
@@ -258,140 +267,75 @@ export class Job {
 
 	// ------------------------------------------------------------ editors
 
-	private installedContext(ctx: string): void {
+	/** The rest of the user's pi configuration, as editors see it under `installed/`. */
+	private installedContext(): Tree {
 		const settings = readJson<Record<string, unknown>>(join(this.snap, "settings.json"), {});
 		const pk = (settings.packages as unknown[] | undefined) ?? [];
 		const pkNames = pk.map((p) => (typeof p === "string" ? p : ((p as { source?: string }).source ?? JSON.stringify(p))));
+		const own = join(this.snap, "APPEND_SYSTEM.md");
 		const lines = [
 			"# The rest of the user's pi configuration (read-only; your overlay is added on top)",
 			"",
 			`- packages/extensions loaded: ${pkNames.join(", ") || "none"}`,
 			`- defaultThinkingLevel: ${settings.defaultThinkingLevel ?? "default"}`,
 			`- other skills already available: ${[...this.existingSkills].sort().join(", ") || "none"}`,
-			`- the user's own APPEND_SYSTEM.md: ${existsSync(join(this.snap, "APPEND_SYSTEM.md")) ? "yes, copied here as APPEND_SYSTEM.md" : "none"}`,
+			`- the user's own APPEND_SYSTEM.md: ${existsSync(own) ? "yes, copied here as APPEND_SYSTEM.md" : "none"}`,
 			"",
 			"The tools the agent actually had are visible in the rollouts' [ACTION] lines.",
 		];
-		writeText(join(ctx, "installed", "README.md"), `${lines.join("\n")}\n`);
-		if (existsSync(join(this.snap, "APPEND_SYSTEM.md"))) cpSync(join(this.snap, "APPEND_SYSTEM.md"), join(ctx, "installed", "APPEND_SYSTEM.md"));
-	}
-
-	private assertNoLeak(root: string, markers: string[]): Effect.Effect<void, LeakDetected> {
-		const walk = (d: string): LeakDetected | null => {
-			for (const n of readdirSync(d)) {
-				const p = join(d, n);
-				if (statSync(p).isDirectory()) {
-					const found = walk(p);
-					if (found) return found;
-				} else if (statSync(p).size < 5_000_000) {
-					const hits = leakHits(readFileSync(p, "utf8"), markers);
-					if (hits.length) return new LeakDetected({ hits, path: p });
-				}
-			}
-			return null;
-		};
-		return Effect.suspend(() => {
-			const found = walk(root);
-			return found ? Effect.fail(found) : Effect.void;
-		});
+		return { "installed/README.md": `${lines.join("\n")}\n`, ...(existsSync(own) ? { "installed/APPEND_SYSTEM.md": readFileSync(own, "utf8") } : {}) };
 	}
 
 	private validateTree(tree: Tree): string[] {
 		return validate(tree, { forbidden: this.forbidden, existingSkills: this.existingSkills, alwaysOnMax: this.d.config.alwaysOnMax });
 	}
 
-	/** One agentic editing session on the improver model, with one validator retry. */
-	editor(
-		scopeDir: string,
+	/** One editor session: edits `start` in place at `context/harness/`, with one validator retry. */
+	private editor(
+		scope: string,
 		label: string,
 		instructions: string,
-		buildCtx: (ctx: string) => Effect.Effect<void, never, ChildProcessSpawner>,
+		context: Tree,
+		source: Improver.Spec["source"],
 		start: Tree,
 		markers: string[],
 		checkNotes?: (notes: string, tree: Tree) => string[],
-	): Effect.Effect<EditResult, LeakDetected, ChildProcessSpawner> {
-		const od = join(this.dir, scopeDir, "edits", label);
-		const resPath = join(od, "result.json");
-		if (existsSync(resPath)) return Effect.succeed(readJson<EditResult>(resPath, null as unknown as EditResult));
-		return Effect.gen({ self: this }, function* () {
-			const wd = join(this.dir, "scratch", scopeDir, `edit-${label}`);
-			rmrf(wd);
-			const ws = join(wd, "ws");
-			const ctx = join(ws, "context");
-			yield* buildCtx(ctx);
-			mkdirp(join(ctx, "harness"));
-			writeTree(start, join(ctx, "harness"));
-			this.installedContext(ctx);
-			yield* this.assertNoLeak(ws, markers);
-			const runId = `${scopeDir}.${label}`.replace(/\//g, ".");
-			makeEditorAgent(join(wd, "agent"), this.d.paths.agentDir, this.d.improver, this.route(runId));
-			const text = prompt("editor_common").replaceAll("{alwaysOnMax}", String(this.d.config.alwaysOnMax)) + "\n" + instructions;
-			const go = (p: string, n: number) =>
-				runPi({
-					agentDir: join(wd, "agent"),
-					cwd: ws,
-					prompt: p,
-					model: this.d.improver,
-					eventsPath: join(od, `events${n}.jsonl`),
-					timeoutSec: this.d.config.editorTimeoutSec,
-					flags: EDITOR_FLAGS,
-					command: this.d.config.piCommand,
-				});
-			mkdirp(od);
-			this.d.log(`editor ${label}: working`);
-			let r = yield* go(text, 1);
-			let cost = r.cost;
-			let notes = r.final;
-			let traj = r.trajectory;
-			let tree = readTree(join(ctx, "harness"));
-			const notesOf = (t: string) => (/<notes>([\s\S]*?)<\/notes>/.exec(t)?.[1] ?? t).trim();
-			const check = () => Effect.map(checkScripts(tree), (scriptErrs) => [...this.validateTree(tree), ...scriptErrs, ...(checkNotes?.(notesOf(notes), tree) ?? [])]);
-			let errs = yield* check();
-			const attempts = [errs];
-			if (errs.length) {
-				this.d.log(`editor ${label}: validator rejected ${errs.length} issue(s); one retry`);
-				const fix = `${text}\n\n## Your previous edit was REJECTED by the validator\n${errs.map((e) => `- ${e}`).join("\n")}\nYour edits are still in context/harness/. Fix them and reply again with <notes>.`;
-				r = yield* go(fix, 2);
-				cost += r.cost;
-				notes = r.final;
-				traj += `\n\n[RETRY]\n${r.trajectory}`;
-				tree = readTree(join(ctx, "harness"));
-				errs = yield* check();
-				attempts.push(errs);
-			}
-			let fellBack = false;
-			if (errs.length) {
-				this.d.log(`editor ${label}: rejected twice; keeping its starting harness`);
-				tree = start;
-				notes = `FALLBACK (validator: ${errs.join("; ")})\n\n${notes}`;
-				fellBack = true;
-			}
-			const res: EditResult = { tree, notes: notesOf(notes), cost, validator: attempts, fellBack };
-			writeText(join(od, "trajectory.md"), traj);
-			writeJson(resPath, res);
-			this.editorCost += cost;
-			rmrf(wd);
-			this.ledger({ stage: "edit", scope: scopeDir, label, cost, rejected: attempts.map((a) => a.length), fellBack });
-			this.d.log(`editor ${label}: done ($${cost.toFixed(4)})`);
-			return res;
-		}).pipe(this.slot(this.d.improver).withPermit);
+	): Effect.Effect<Improver.Outcome, Improver.LeakDetected, ChildProcessSpawner> {
+		return this.sessions.run({
+			record: join(scope, "edits", label),
+			runId: `${scope}.${label}`.replace(/\//g, "."),
+			label: `editor ${label}`,
+			prompt: prompt("editor_common").replaceAll("{alwaysOnMax}", String(this.d.config.alwaysOnMax)) + "\n" + instructions,
+			context: { ...context, ...this.installedContext() },
+			source,
+			harness: start,
+			markers,
+			check: (tree, notes) => Effect.map(checkScripts(tree), (scriptErrs) => [...this.validateTree(tree), ...scriptErrs, ...(checkNotes?.(notes, tree) ?? [])]),
+		});
 	}
 
-	private baseContext(task: Task, ctx: string, refs: string[], lib: Library | null): Effect.Effect<void, never, ChildProcessSpawner> {
-		return Effect.gen({ self: this }, function* () {
-			mkdirp(ctx);
-			writeText(join(ctx, "task.md"), task.prompt);
-			if (task.original) writeText(join(ctx, "rollouts", "original-session.md"), task.original);
-			yield* task.sourceForEditors(join(ctx, "source"));
-			for (const lab of refs) {
-				const v = this.view(task, lab);
-				writeText(join(ctx, "rollouts", `${lab}.md`), v.trajectory);
-				writeText(join(ctx, "deliverables", `${lab}.diff`), v.deliverable);
-			}
-			// A task never sees its own entry (from an earlier /learn of the same session).
-			if (lib) lib.exportTo(join(ctx, "library"), [task.id]);
-			else writeText(join(ctx, "library", "INDEX.md"), "# Library index\n\n(empty)\n");
-		});
+	/** What an editor reads about a task: its prompt, runs, and the library (never the task's own entry). */
+	private baseContext(task: Task, refs: string[], lib: Library | null): Tree {
+		const ctx: Tree = { "task.md": task.prompt };
+		if (task.original) ctx["rollouts/original-session.md"] = task.original;
+		for (const lab of refs) {
+			const v = this.view(task, lab);
+			ctx[`rollouts/${lab}.md`] = v.trajectory;
+			ctx[`deliverables/${lab}.diff`] = v.deliverable;
+		}
+		return { ...ctx, ...(lib ? lib.exportTree([task.id]) : { "library/INDEX.md": EMPTY_INDEX }) };
+	}
+
+	/** What a session sees of one candidate: its overlay, its diff, the editor's notes and its probe run. */
+	private candidateFiles(task: Task, c: Candidate): Tree {
+		const v = this.view(task, c.probe);
+		return {
+			...under("harness", c.r.tree),
+			"diff.patch": treeDiff(this.d.owned, c.r.tree) || "(no change)",
+			"notes.md": c.r.notes,
+			"rollout.md": v.trajectory,
+			"deliverable.diff": v.deliverable,
+		};
 	}
 
 	// ------------------------------------------------------------ task-level recursion (k = 1)
@@ -401,7 +345,7 @@ export class Job {
 	 * `opts.library` null is the paper's w/o-library ablation: editors see an empty library and
 	 * nothing is written. `opts.write` false freezes the library (held-out measurement).
 	 */
-	trainTask(task: Task, opts: TrainOpts = { library: this.lib, write: true }): Effect.Effect<TaskSummary, LeakDetected, ChildProcessSpawner> {
+	trainTask(task: Task, opts: TrainOpts = { library: this.lib, write: true }): Effect.Effect<TaskSummary, Improver.LeakDetected, ChildProcessSpawner> {
 		return Effect.gen({ self: this }, function* () {
 			const H = this.d.owned;
 			const arm = opts.arm ?? "";
@@ -420,13 +364,12 @@ export class Job {
 			}
 			const visible = (lib?.entries() ?? []).filter((x) => x !== task.id).length;
 			st("propose", visible ? `two editors study the run and ${visible} library entr${visible === 1 ? "y" : "ies"}` : "two editors study the run and propose changes");
+			const source = (dst: string) => task.sourceForEditors(dst);
 			const [inv, dom] = yield* Effect.all(
-				(["inv", "dom"] as const).map((s) =>
-					this.editor(scope, `${s}1`, prompt(`propose_${s}`), (c) => this.baseContext(task, c, ["ref1"], lib), H, task.hiddenMarkers),
-				),
+				(["inv", "dom"] as const).map((s) => this.editor(scope, `${s}1`, prompt(`propose_${s}`), this.baseContext(task, ["ref1"], lib), source, H, task.hiddenMarkers)),
 				{ concurrency: "unbounded" },
 			);
-			const cands: Array<{ id: string; r: EditResult; probe: string }> = [];
+			const cands: Candidate[] = [];
 			for (const [id, r] of [["inv1", inv], ["dom1", dom]] as const) {
 				if (treesEqual(r.tree, H)) continue; // KEEP_BASE
 				const same = cands.find((c) => treesEqual(c.r.tree, r.tree));
@@ -459,19 +402,8 @@ export class Job {
 				scope,
 				"compose1",
 				prompt("compose").replaceAll("{j}", "1").replaceAll("{k}", "1"),
-				(ctx) =>
-					Effect.gen({ self: this }, function* () {
-						yield* this.baseContext(task, ctx, ["ref1"], lib);
-						for (const c of cands) {
-							const pd = join(ctx, "pool", c.id);
-							writeTree(c.r.tree, join(pd, "harness"));
-							const v = this.view(task, c.probe);
-							writeText(join(pd, "diff.patch"), treeDiff(H, c.r.tree) || "(identical to current harness)");
-							writeText(join(pd, "notes.md"), c.r.notes);
-							writeText(join(pd, "rollout.md"), v.trajectory);
-							writeText(join(pd, "deliverable.diff"), v.deliverable);
-						}
-					}),
+				{ ...this.baseContext(task, ["ref1"], lib), ...Object.assign({}, ...cands.map((c) => under(`pool/${c.id}`, this.candidateFiles(task, c)))) },
+				source,
 				H,
 				task.hiddenMarkers,
 			);
@@ -529,107 +461,88 @@ export class Job {
 
 	private reflect(
 		task: Task,
-		cands: Array<{ id: string; r: EditResult; probe: string }>,
+		cands: Candidate[],
 		composeNotes: string,
 		adopted: Tree,
 		finalLabel: string,
 		lib: Library | null,
 		used: UsedEntry[],
-	): Effect.Effect<{ experience: string | null; revisions: Record<string, string> }, LeakDetected, ChildProcessSpawner> {
-		const od = join(this.dir, "tasks", task.id, "edits", "reflect");
-		const resPath = join(od, "result.json");
-		if (existsSync(resPath)) return Effect.succeed(readJson(resPath, { experience: null, revisions: {} }));
+	): Effect.Effect<{ experience: string | null; revisions: Record<string, string> }, Improver.LeakDetected, ChildProcessSpawner> {
 		const H = this.d.owned;
-		return Effect.gen({ self: this }, function* () {
-			const wd = join(this.dir, "scratch", task.id, "reflect");
-			rmrf(wd);
-			const ws = join(wd, "ws");
-			const rec = join(ws, "context", "record");
-			writeText(join(rec, "task.md"), task.prompt);
-			if (task.original) writeText(join(rec, "reference", "original-session.md"), task.original);
-			const ref = this.view(task, "ref1");
-			writeText(join(rec, "reference", "ref1.rollout.md"), ref.trajectory);
-			writeText(join(rec, "reference", "ref1.deliverable.diff"), ref.deliverable);
-			for (const c of cands) {
-				const v = this.view(task, c.probe);
-				const cd = join(rec, "candidates", c.id);
-				writeTree(c.r.tree, join(cd, "harness"));
-				writeText(join(cd, "diff.patch"), treeDiff(H, c.r.tree) || "(no change)");
-				writeText(join(cd, "notes.md"), c.r.notes);
-				writeText(join(cd, "rollout.md"), v.trajectory);
-				writeText(join(cd, "deliverable.diff"), v.deliverable);
-			}
-			writeText(join(rec, "compose", "compose1.notes.md"), composeNotes);
-			const fin = this.view(task, finalLabel);
-			writeTree(adopted, join(rec, "adopted", "harness"));
-			writeText(join(rec, "adopted", "diff.patch"), treeDiff(H, adopted) || "(no change: the starting harness was kept)");
-			writeText(join(rec, "adopted", "rollout.md"), fin.trajectory);
-			writeText(join(rec, "adopted", "deliverable.diff"), fin.deliverable);
-			writeText(join(ws, "context", "library", "INDEX.md"), lib ? lib.indexText([task.id]) : "# Library index\n\n(empty)\n");
-			// Entries this task reused: editable copies the reflector may revise or retire.
-			const before: Record<string, string> = {};
-			for (const u of used) {
-				const d = join(ws, "context", "library_used", u.entry);
-				before[u.entry] = lib!.experience(u.entry);
-				writeText(join(d, "EXPERIENCE.md"), before[u.entry]);
-				writeTree(lib!.harness(u.entry), join(d, "harness"));
-				writeJson(join(d, "this_task_use.json"), {
-					cited_by_an_editor: u.cited,
-					share_of_a_candidate_taken_from_it: u.containment,
-					survived_into_adopted_harness: u.kept,
-					history: lib!.stats(u.entry).uses,
-				});
-			}
-			yield* this.assertNoLeak(ws, task.hiddenMarkers);
-			makeEditorAgent(join(wd, "agent"), this.d.paths.agentDir, this.d.improver, this.route(`${task.id}.reflect`));
-			mkdirp(od);
-			this.d.log(`[${task.id}] reflector: working`);
-			const r = yield* runPi({
-				agentDir: join(wd, "agent"),
-				cwd: ws,
-				prompt: prompt("reflect"),
-				model: this.d.improver,
-				eventsPath: join(od, "events.jsonl"),
-				timeoutSec: this.d.config.editorTimeoutSec,
-				flags: EDITOR_FLAGS,
-				command: this.d.config.piCommand,
+		const ref = this.view(task, "ref1");
+		const fin = this.view(task, finalLabel);
+		const record: Tree = {
+			"task.md": task.prompt,
+			...(task.original ? { "reference/original-session.md": task.original } : {}),
+			"reference/ref1.rollout.md": ref.trajectory,
+			"reference/ref1.deliverable.diff": ref.deliverable,
+			...Object.assign({}, ...cands.map((c) => under(`candidates/${c.id}`, this.candidateFiles(task, c)))),
+			"compose/compose1.notes.md": composeNotes,
+			...under("adopted/harness", adopted),
+			"adopted/diff.patch": treeDiff(H, adopted) || "(no change: the starting harness was kept)",
+			"adopted/rollout.md": fin.trajectory,
+			"adopted/deliverable.diff": fin.deliverable,
+		};
+		// Entries this task reused: editable copies the reflector may revise or retire.
+		const before: Record<string, string> = {};
+		const usedFiles: Tree = {};
+		for (const u of used) {
+			before[u.entry] = lib!.experience(u.entry);
+			Object.assign(usedFiles, under(`${u.entry}/harness`, lib!.harness(u.entry)), {
+				[`${u.entry}/EXPERIENCE.md`]: before[u.entry],
+				[`${u.entry}/this_task_use.json`]: `${JSON.stringify(
+					{
+						cited_by_an_editor: u.cited,
+						share_of_a_candidate_taken_from_it: u.containment,
+						survived_into_adopted_harness: u.kept,
+						history: lib!.stats(u.entry).uses,
+					},
+					null,
+					1,
+				)}\n`,
 			});
-			const f = join(ws, "EXPERIENCE.md");
-			const experience = existsSync(f) && readFileSync(f, "utf8").trim() ? readFileSync(f, "utf8") : null;
-			const revisions: Record<string, string> = {};
-			for (const u of used) {
-				const p = join(ws, "context", "library_used", u.entry, "EXPERIENCE.md");
-				const text = existsSync(p) ? readFileSync(p, "utf8") : "";
-				// A revision must still be an experience note (or a retirement), not a wipe.
-				if (text.trim() && text !== before[u.entry] && (/^##\s*Lessons/im.test(text) || retiredReason(text))) revisions[u.entry] = text;
-			}
-			writeText(join(od, "trajectory.md"), r.trajectory);
-			writeJson(resPath, { experience, revisions, cost: r.cost, final: r.final });
-			this.editorCost += r.cost;
-			rmrf(wd);
-			this.ledger({ stage: "reflect", task: task.id, cost: r.cost, experience: !!experience, revised: Object.keys(revisions) });
-			this.d.log(`[${task.id}] reflector: ${experience ? "new entry" : "no new entry"}${Object.keys(revisions).length ? `, revised ${Object.keys(revisions).length}` : ""}`);
-			return { experience, revisions };
-		}).pipe(this.slot(this.d.improver).withPermit);
+		}
+		const revisionPath = (e: string) => `context/library_used/${e}/EXPERIENCE.md`;
+		return this.sessions
+			.run({
+				record: join("tasks", task.id, "edits", "reflect"),
+				runId: `${task.id}.reflect`,
+				label: `[${task.id}] reflector`,
+				prompt: prompt("reflect"),
+				context: { ...under("record", record), "library/INDEX.md": lib ? lib.indexText([task.id]) : EMPTY_INDEX, ...under("library_used", usedFiles) },
+				markers: task.hiddenMarkers,
+				outputs: ["EXPERIENCE.md", ...used.map((u) => revisionPath(u.entry))],
+			})
+			.pipe(
+				Effect.map((o) => {
+					const written = o.outputs["EXPERIENCE.md"];
+					const experience = written?.trim() ? written : null;
+					const revisions: Record<string, string> = {};
+					for (const u of used) {
+						const text = o.outputs[revisionPath(u.entry)] ?? "";
+						// A revision must still be an experience note (or a retirement), not a wipe.
+						if (text.trim() && text !== before[u.entry] && (/^##\s*Lessons/im.test(text) || retiredReason(text))) revisions[u.entry] = text;
+					}
+					this.d.log(`[${task.id}] reflector: ${experience ? "new entry" : "no new entry"}${Object.keys(revisions).length ? `, revised ${Object.keys(revisions).length}` : ""}`);
+					return { experience, revisions };
+				}),
+			);
 	}
 
 	// ------------------------------------------------------------ one installable overlay
 
-	consolidate(): Effect.Effect<EditResult, LeakDetected, ChildProcessSpawner> {
+	consolidate(): Effect.Effect<Improver.Outcome, Improver.LeakDetected, ChildProcessSpawner> {
 		this.d.stage?.("merge", "merging the lessons into one change for your pi");
 		const entries = this.lib.entries();
 		if (!entries.length) {
-			return Effect.succeed({ tree: this.d.owned, notes: "KEEP_BASE -> the library has no supported lessons yet", cost: 0, validator: [], fellBack: false });
+			return Effect.succeed({ tree: this.d.owned, notes: "KEEP_BASE -> the library has no supported lessons yet", outputs: {}, cost: 0, validator: [], fellBack: false });
 		}
 		return this.editor(
 			"consolidate",
 			"consolidate",
 			prompt("consolidate"),
-			(ctx) =>
-				Effect.sync(() => {
-					mkdirp(ctx);
-					this.lib.exportTo(join(ctx, "library"));
-				}),
+			this.lib.exportTree(),
+			undefined,
 			this.d.owned,
 			[],
 			(notes, tree) => (treesEqual(tree, this.d.owned) ? [] : checkConsolidateNotes(notes, entries)),

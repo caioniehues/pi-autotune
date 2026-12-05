@@ -143,3 +143,20 @@ test("harnessing-level recursion end to end: discover, store, reuse, revise, ret
 		await second.close();
 	}
 });
+
+test("an editor whose context names grader material is refused before pi starts", async () => {
+	const root = tmp();
+	const d = task(root, "t-leak", "Write a script; compare with expected.json.\n");
+	writeFileSync(join(d, "expected.json"), "{}");
+	const { job, close } = await newJob("job-leak");
+	try {
+		const [t] = loadFolderTasks([d]);
+		assert.ok(t.hiddenMarkers.includes("expected.json"));
+		await assert.rejects(go(job.trainTask(t)), (e: { _tag?: string; path?: string }) => e._tag === "LeakDetected" && /edits\/(inv1|dom1)\/ws\/context\//.test(e.path!));
+		const edits = join(job.dir, "tasks", "t-leak", "train", "edits");
+		for (const label of ["inv1", "dom1"]) assert.ok(!existsSync(join(edits, label, "events1.jsonl")), `${label} never ran`);
+		assert.ok(!existsSync(join(job.dir, "scratch", "tasks", "t-leak", "train", "edits", "inv1")), "the workspace is removed");
+	} finally {
+		await close();
+	}
+});

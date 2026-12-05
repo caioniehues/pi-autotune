@@ -1,6 +1,6 @@
 import { cpSync, existsSync, readdirSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
-import { readTree, type Tree, writeTree } from "./tree.ts";
+import { readTree, type Tree, under, writeTree } from "./tree.ts";
 import { Schema } from "effect";
 import { escapeRe, mkdirp, readJsonAs, rmrf, writeJson, writeText } from "./util.ts";
 
@@ -203,14 +203,14 @@ export class Library {
 		writeText(join(this.dir, "INDEX.md"), this.indexText());
 	}
 
-	/** What a model session gets: active entries (harness + EXPERIENCE.md) and the index. */
-	exportTo(dst: string, exclude: string[] = []): void {
-		mkdirp(dst);
-		writeText(join(dst, "INDEX.md"), this.indexText(exclude));
+	/** What a model session gets, under `library/`: active entries (harness + EXPERIENCE.md) and the index. */
+	exportTree(exclude: string[] = []): Tree {
+		const out: Tree = { "library/INDEX.md": this.indexText(exclude) };
 		for (const e of this.entries().filter((x) => !exclude.includes(x))) {
-			writeTree(this.harness(e), join(dst, e, "harness"));
-			writeText(join(dst, e, "EXPERIENCE.md"), this.experience(e));
+			Object.assign(out, under(`library/${e}/harness`, this.harness(e)));
+			out[`library/${e}/EXPERIENCE.md`] = this.experience(e);
 		}
+		return out;
 	}
 
 	/** Entries named in editor/composer notes, as `<entry>/` or the bare entry id. */

@@ -1,0 +1,173 @@
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { Effect, Schema, type Semaphore } from "effect";
+import type { ChildProcessSpawner } from "effect/process/ChildProcessSpawner";
+import { makeEditorAgent } from "./agentdir.ts";
+import { leakHits } from "./events.ts";
+import { runPi } from "./pi.ts";
+import { readTree, type Tree, writeTree } from "./tree.ts";
+import { mkdirp, readJsonAs, rmrf, writeJson, writeText } from "./util.ts";
+
+/*
+ * An improver session: one pi session on the improver model, in a throwaway workspace that
+ * holds only what the session may read (`context/`). Editors edit the overlay in place at
+ * `context/harness/`; the reflector writes files the caller names in `outputs`. Every
+ * context is checked for grader material before the session starts.
+ */
+
+/** Grader material reached a model's context; the session is refused. */
+export class LeakDetected extends Schema.TaggedError<LeakDetected>()("LeakDetected", { hits: Schema.Array(Schema.String), path: Schema.String }) {
+	override get message() {
+		return `LEAK: grader material ${JSON.stringify(this.hits)} in model context: ${this.path}`;
+	}
+}
+
+export interface Spec {
+	/** Job-relative folder for this session's transcript and cached result. */
+	record: string;
+	/** Names this session's requests in the limiter's statistics. */
+	runId: string;
+	/** Short name for progress lines. */
+	label: string;
+	prompt: string;
+	/** Files the session reads, relative to `context/`. */
+	context: Tree;
+	/** Writes the task's input files into `context/source/`. */
+	source?: (dst: string) => Effect.Effect<void, never, ChildProcessSpawner>;
+	/** The overlay to edit in place at `context/harness/`; the session's result `tree`. */
+	harness?: Tree;
+	/** Strings that must not appear anywhere in the workspace. */
+	markers: string[];
+	/** Problems with the edited overlay. The session gets them back once to fix them; if they remain, the starting overlay is kept. */
+	check?: (tree: Tree, notes: string) => Effect.Effect<string[], never, ChildProcessSpawner>;
+	/** Workspace-relative files to read back after the session (missing files are left out). */
+	outputs?: string[];
+}
+
+export const Outcome = Schema.Struct({
+	/** The overlay at `context/harness/` after the session (the starting one if it fell back). */
+	tree: Schema.Record(Schema.String, Schema.String),
+	/** The `<notes>` of the final reply, or the whole reply. */
+	notes: Schema.String,
+	outputs: Schema.Record(Schema.String, Schema.String),
+	cost: Schema.Number,
+	/** The check's findings per attempt. */
+	validator: Schema.Array(Schema.Array(Schema.String)),
+	fellBack: Schema.Boolean,
+});
+export interface Outcome extends Schema.Schema.Type<typeof Outcome> {}
+
+export interface Deps {
+	jobDir: string;
+	/** The user's real pi config: models.json and auth.json come from here. */
+	agentDir: string;
+	model: string;
+	timeoutSec: number;
+	piCommand?: readonly string[];
+	/** Point the session's models.json at the limiter. */
+	route: (runId: string) => (dir: string) => void;
+	/** Limits the improver's pi processes. */
+	slot: Semaphore.Semaphore;
+	log: (line: string) => void;
+	/** Called once per session that actually ran (not for cached results). */
+	ran: (spec: Spec, outcome: Outcome) => void;
+}
+
+const FLAGS = ["-na", "-nc", "--no-mcp", "-ne", "-ns", "-np"];
+
+const notesOf = (text: string) => (/<notes>([\s\S]*?)<\/notes>/.exec(text)?.[1] ?? text).trim();
+
+/** The first file under `root` that mentions a marker. */
+function findLeak(root: string, markers: string[]): LeakDetected | null {
+	if (!markers.length) return null;
+	for (const n of readdirSync(root)) {
+		const p = join(root, n);
+		if (statSync(p).isDirectory()) {
+			const found = findLeak(p, markers);
+			if (found) return found;
+		} else if (statSync(p).size < 5_000_000) {
+			const hits = leakHits(readFileSync(p, "utf8"), markers);
+			if (hits.length) return new LeakDetected({ hits, path: p });
+		}
+	}
+	return null;
+}
+
+/** Run improver sessions for one job. A session whose result is cached is not run again. */
+export function make(d: Deps) {
+	const run = (spec: Spec): Effect.Effect<Outcome, LeakDetected, ChildProcessSpawner> => {
+		const od = join(d.jobDir, spec.record);
+		const resPath = join(od, "result.json");
+		const cached = readJsonAs(Schema.NullOr(Outcome), resPath, null);
+		if (cached) return Effect.succeed(cached);
+		const wd = join(d.jobDir, "scratch", spec.record);
+		const ws = join(wd, "ws");
+		const ctx = join(ws, "context");
+		const start = spec.harness ?? {};
+		return Effect.gen(function* () {
+			rmrf(wd);
+			writeTree(spec.context, ctx);
+			if (spec.source) yield* spec.source(join(ctx, "source"));
+			if (spec.harness) {
+				mkdirp(join(ctx, "harness"));
+				writeTree(start, join(ctx, "harness"));
+			}
+			const leak = findLeak(ws, spec.markers);
+			if (leak) return yield* leak;
+			makeEditorAgent(join(wd, "agent"), d.agentDir, d.model, d.route(spec.runId));
+			mkdirp(od);
+			const go = (prompt: string, n: number) =>
+				runPi({
+					agentDir: join(wd, "agent"),
+					cwd: ws,
+					prompt,
+					model: d.model,
+					eventsPath: join(od, `events${n}.jsonl`),
+					timeoutSec: d.timeoutSec,
+					flags: FLAGS,
+					command: d.piCommand,
+				});
+			d.log(`${spec.label}: working`);
+			let r = yield* go(spec.prompt, 1);
+			let cost = r.cost;
+			let notes = notesOf(r.final);
+			let transcript = r.trajectory;
+			let tree = readTree(join(ctx, "harness"));
+			const attempts: string[][] = [];
+			let fellBack = false;
+			if (spec.check) {
+				let errs = yield* spec.check(tree, notes);
+				attempts.push(errs);
+				if (errs.length) {
+					d.log(`${spec.label}: validator rejected ${errs.length} issue(s); one retry`);
+					const fix = `${spec.prompt}\n\n## Your previous edit was REJECTED by the validator\n${errs.map((e) => `- ${e}`).join("\n")}\nYour edits are still in context/harness/. Fix them and reply again with <notes>.`;
+					r = yield* go(fix, 2);
+					cost += r.cost;
+					notes = notesOf(r.final);
+					transcript += `\n\n[RETRY]\n${r.trajectory}`;
+					tree = readTree(join(ctx, "harness"));
+					errs = yield* spec.check(tree, notes);
+					attempts.push(errs);
+				}
+				if (errs.length) {
+					d.log(`${spec.label}: rejected twice; keeping its starting harness`);
+					tree = start;
+					notes = `FALLBACK (validator: ${errs.join("; ")})\n\n${notes}`;
+					fellBack = true;
+				}
+			}
+			const outputs: Record<string, string> = {};
+			for (const rel of spec.outputs ?? []) if (existsSync(join(ws, rel))) outputs[rel] = readFileSync(join(ws, rel), "utf8");
+			const outcome: Outcome = { tree: spec.harness ? tree : {}, notes, outputs, cost, validator: attempts, fellBack };
+			writeText(join(od, "trajectory.md"), transcript);
+			writeJson(resPath, outcome);
+			d.ran(spec, outcome);
+			d.log(`${spec.label}: done ($${cost.toFixed(4)})`);
+			return outcome;
+		}).pipe(
+			Effect.ensuring(Effect.sync(() => rmrf(wd))),
+			d.slot.withPermit,
+		);
+	};
+	return { run };
+}
