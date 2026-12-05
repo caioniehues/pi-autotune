@@ -19,7 +19,7 @@ import { readRunMeta, type RunMeta, Runs } from "../src/runs.ts";
 import { ConfigInvalid, DEFAULTS, loadConfig, type Paths } from "../src/config.ts";
 import { leakHits, parseEvents } from "../src/events.ts";
 import { install, undo } from "../src/install.ts";
-import { piCommand } from "../src/pi.ts";
+import { DEPTH_ENV, piCommand, runPi } from "../src/pi.ts";
 import { run } from "../src/proc.ts";
 import * as Limiter from "../src/proxy.ts";
 import { looksLocal } from "../src/proxy.ts";
@@ -668,4 +668,27 @@ test("run records: an arm leaves out unfinished runs and does not count ungraded
 	assert.equal(row.medianSecs, 20, "queue time is not run time");
 	assert.equal(row.overlayLoaded, 3);
 	assert.deepEqual(runs.view("t", "a_1"), { trajectory: "t", deliverable: "d" });
+});
+
+test("runPi refuses to nest deeper than a real chain, so a pi command that starts itself stops", async () => {
+	const d = tmp();
+	const probe = (n: string) => ({
+		agentDir: d,
+		cwd: d,
+		prompt: "x",
+		model: "a/b",
+		eventsPath: join(d, `${n}.jsonl`),
+		timeoutSec: 30,
+		command: [process.execPath, join(d, "record-depth.mjs"), join(d, n)],
+	});
+	writeFileSync(join(d, "record-depth.mjs"), `import { writeFileSync } from "node:fs";\nwriteFileSync(process.argv[2], process.env.${DEPTH_ENV});\n`);
+	await go(runPi(probe("first")));
+	assert.equal(readFileSync(join(d, "first"), "utf8"), "1", "a child runs one level deeper");
+	process.env[DEPTH_ENV] = "4";
+	try {
+		await assert.rejects(go(runPi(probe("deep"))), /runPi is nested 4 deep/);
+		assert.ok(!existsSync(join(d, "deep")), "nothing was started");
+	} finally {
+		delete process.env[DEPTH_ENV];
+	}
 });

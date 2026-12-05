@@ -20,6 +20,14 @@ export function piCommand(override?: readonly string[]): string[] {
 
 export const CHILD_ENV = "AUTOTUNE_CHILD";
 
+/**
+ * How many runPi processes this one is nested in. A real chain is at most 3 deep (the user's pi,
+ * a /learn run, a test inside it that calls runPi); deeper means a command that starts itself,
+ * such as the default piCommand from a script that is not pi.
+ */
+export const DEPTH_ENV = "AUTOTUNE_DEPTH";
+const MAX_DEPTH = 4;
+
 export interface PiRun {
 	agentDir: string;
 	cwd: string;
@@ -40,11 +48,15 @@ export interface PiResult extends RunStats {
 /** One pi process in JSON mode. Interrupting it kills the whole process tree. */
 export const runPi = (r: PiRun): Effect.Effect<PiResult, never, ChildProcessSpawner> =>
 	Effect.gen(function* () {
+		const depth = Number(process.env[DEPTH_ENV] ?? 0);
+		if (depth >= MAX_DEPTH)
+			return yield* Effect.die(new Error(`runPi is nested ${depth} deep: the pi command (${piCommand(r.command).join(" ")}) probably starts itself; set config.piCommand`));
 		const env: NodeJS.ProcessEnv = {};
 		for (const [k, v] of Object.entries(process.env)) if (!k.startsWith("PI_")) env[k] = v;
 		env.PI_CODING_AGENT_DIR = r.agentDir;
 		env.PI_SKIP_VERSION_CHECK = "1";
 		env[CHILD_ENV] = "1"; // pi-autotune stays inert inside the pi processes it starts
+		env[DEPTH_ENV] = String(depth + 1);
 		const [cmd, ...pre] = piCommand(r.command);
 		const slash = r.model.indexOf("/");
 		const args = [
