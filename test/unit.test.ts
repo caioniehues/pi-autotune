@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { Effect, Fiber, type Scope } from "effect";
-import { applyOverlay, BEGIN, conflicts, END, routeModels, stripOwned } from "../src/agentdir.ts";
+import { applyOverlay, BEGIN, checkPiConfig, conflicts, END, routeModels, stripOwned } from "../src/agentdir.ts";
 import { completeArgs, parseArgs } from "../src/args.ts";
 import { renderProgress } from "../src/widget.ts";
 import { rankModels, renderPicker } from "../src/picker.ts";
@@ -720,6 +720,25 @@ test("tests make temp folders only through test/tmp.ts, which removes them", () 
 	const direct = /\bmkdte[m]p(Sync)?\(|\btmpdi[r]\(\)/;
 	const offenders = readdirSync(dir).filter((f) => /\.(ts|mjs)$/.test(f) && f !== "tmp.ts" && direct.test(readFileSync(join(dir, f), "utf8")));
 	assert.deepEqual(offenders, [], "use tempDirs() from test/tmp.ts: folders made directly in the temp dir are never removed");
+});
+
+test("source files parse JSON only through parseJson in util.ts, so every file is decoded with Schema", () => {
+	const dir = join(import.meta.dirname, "..", "src");
+	const offenders = readdirSync(dir).filter((f) => f.endsWith(".ts") && f !== "util.ts" && readFileSync(join(dir, f), "utf8").includes("JSON.parse("));
+	assert.deepEqual(offenders, [], "parse with parseJson() from util.ts and decode the result with a Schema");
+});
+
+test("checkPiConfig refuses a models.json or settings.json that does not decode, and names the file", async () => {
+	const d = tmp();
+	await go(checkPiConfig(d));
+	writeFileSync(join(d, "settings.json"), JSON.stringify({ packages: ["./x"] }));
+	writeFileSync(join(d, "models.json"), JSON.stringify({ providers: { vllm: { baseUrl: "http://h/v1", api: "openai-completions" } } }));
+	await go(checkPiConfig(d));
+	writeFileSync(join(d, "models.json"), JSON.stringify({ providers: { vllm: { baseUrl: 8000 } } }));
+	await assert.rejects(go(checkPiConfig(d)), (e: { _tag?: string; message?: string }) => e._tag === "PiConfigInvalid" && e.message!.startsWith(join(d, "models.json")));
+	writeFileSync(join(d, "models.json"), "{}");
+	writeFileSync(join(d, "settings.json"), "{not json");
+	await assert.rejects(go(checkPiConfig(d)), (e: { _tag?: string; message?: string }) => e._tag === "PiConfigInvalid" && e.message!.startsWith(join(d, "settings.json")));
 });
 
 test("/learn completions: none for a word typed in full, so Enter sends the line", () => {

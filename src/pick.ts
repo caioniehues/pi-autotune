@@ -1,7 +1,11 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { type Effect, Schema } from "effect";
-import { type FsError, fsTry, readJsonAsSync } from "./util.ts";
+import { type Effect, Option, Schema } from "effect";
+import { type FsError, fsTry, parseJson, readJsonAsSync } from "./util.ts";
+
+/** A session line written by an assistant turn, with the model that wrote it. */
+const AssistantLine = Schema.Struct({ message: Schema.Struct({ role: Schema.Literal("assistant"), provider: Schema.String, model: Schema.String }) });
+const decodeAssistantLine = Schema.decodeUnknownOption(AssistantLine);
 
 /** The part of the user's settings.json that names their default model. */
 const DefaultModel = Schema.Struct({ defaultProvider: Schema.optionalKey(Schema.String), defaultModel: Schema.optionalKey(Schema.String) });
@@ -33,12 +37,10 @@ function familiarModelsSync(agentDir: string, scoped: string[], recentFiles: num
 		for (const { f } of files.sort((a, b) => b.t - a.t).slice(0, recentFiles)) {
 			for (const line of readFileSync(f, "utf8").split("\n")) {
 				if (!line.includes('"assistant"')) continue;
-				try {
-					const m = JSON.parse(line).message as { role?: string; provider?: string; model?: string } | undefined;
-					if (m?.role === "assistant" && m.provider && m.model) counts.set(`${m.provider}/${m.model}`, (counts.get(`${m.provider}/${m.model}`) ?? 0) + 1);
-				} catch {
-					/* partial line */
-				}
+				const a = decodeAssistantLine(parseJson(line)); // a partial last line does not decode
+				if (Option.isNone(a)) continue;
+				const { provider, model } = a.value.message;
+				if (provider && model) counts.set(`${provider}/${model}`, (counts.get(`${provider}/${model}`) ?? 0) + 1);
 			}
 		}
 	}

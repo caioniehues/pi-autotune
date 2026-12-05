@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join, normalize, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Effect, Schema, Semaphore } from "effect";
 import type { ChildProcessSpawner } from "effect/process/ChildProcessSpawner";
-import { configHash, conflicts, makeProbeAgent, type Route, routeModels, snapshot } from "./agentdir.ts";
+import { checkPiConfig, configHash, conflicts, makeProbeAgent, type PiConfigInvalid, type Route, routeModels, snapshot } from "./agentdir.ts";
 import type { Config, Paths } from "./config.ts";
 import { leakHits } from "./events.ts";
 import * as Improver from "./improver.ts";
@@ -130,10 +130,11 @@ export class Job {
 	readonly lib: Library;
 	readonly runs: Runs;
 
-	init(): Effect.Effect<void, FsError, ChildProcessSpawner> {
+	init(): Effect.Effect<void, FsError | PiConfigInvalid, ChildProcessSpawner> {
 		return Effect.gen({ self: this }, function* () {
 			yield* mkdirp(this.dir);
 			yield* snapshot(this.d.paths.agentDir, this.snap, this.d.owned);
+			yield* checkPiConfig(this.snap);
 			yield* fsTry(() => {
 				const own = join(this.snap, "skills");
 				if (existsSync(own)) for (const n of readdirSync(own)) (this.existingSkills.add(n), this.agentDirSkills.add(n));

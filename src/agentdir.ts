@@ -1,15 +1,57 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync, cpSync, unlinkSync } from "node:fs";
 import { join, relative, resolve as resolvePath, sep } from "node:path";
-import { Effect } from "effect";
+import { Effect, Schema } from "effect";
 import type { ChildProcessSpawner } from "effect/process/ChildProcessSpawner";
 import { run } from "./proc.ts";
 import type { Limiter } from "./proxy.ts";
 import { type Tree, writeTreeSync } from "./tree.ts";
-import { type FsError, fsTry, mkdirpSync, rmrf, rmrfSync, sha256, writeJsonSync } from "./util.ts";
+import { exists, type FsError, fsTry, mkdirpSync, parseJson, readText, rmrf, rmrfSync, sha256, writeJsonSync } from "./util.ts";
 
 export const STATE_DIR_NAME = "pi-autotune";
 export const BEGIN = "<!-- pi-autotune:begin -->";
 export const END = "<!-- pi-autotune:end -->";
+
+/** An object with these keys, keeping every other key as it is (the file is written back). */
+const Open = <F extends Schema.Struct.Fields>(fields: F) => Schema.StructWithRest(Schema.Struct(fields), [Schema.Record(Schema.String, Schema.Unknown)]);
+
+/** The part of pi's models.json that the limiter rewrites. */
+const ModelsFile = Open({
+	providers: Schema.optionalKey(Schema.Record(Schema.String, Open({ baseUrl: Schema.optionalKey(Schema.String), models: Schema.optionalKey(Schema.Array(Open({ baseUrl: Schema.optionalKey(Schema.String) }))) }))),
+});
+
+/** pi's settings.json: any object. */
+const SettingsFile = Schema.Record(Schema.String, Schema.Unknown);
+
+/** A file of the user's pi config does not decode, so its copies cannot be made. */
+export class PiConfigInvalid extends Schema.TaggedError<PiConfigInvalid>()("PiConfigInvalid", { file: Schema.String, issue: Schema.String }) {
+	override get message() {
+		return `${this.file} is not valid: ${this.issue}`;
+	}
+}
+
+const PI_CONFIG_FILES: ReadonlyArray<readonly [string, Schema.ConstraintDecoder<unknown>]> = [
+	["models.json", ModelsFile],
+	["settings.json", SettingsFile],
+];
+
+/** Check the pi config files that copies of `dir` rewrite: models.json and settings.json. */
+export const checkPiConfig = (dir: string): Effect.Effect<void, PiConfigInvalid | FsError> =>
+	Effect.forEach(PI_CONFIG_FILES, ([name, schema]) =>
+		Effect.gen(function* () {
+			const file = join(dir, name);
+			if (!(yield* exists(file))) return;
+			const text = yield* readText(file);
+			yield* Schema.decodeUnknownEffect(schema)(parseJson(text)).pipe(Effect.mapError((e) => new PiConfigInvalid({ file, issue: e.message })));
+		}),
+	).pipe(Effect.asVoid);
+
+/** A pi config file that `checkPiConfig` passed when the job started; null when it is missing. */
+const readChecked = <S extends Schema.ConstraintDecoder<unknown>>(file: string, schema: S): Effect.Effect<S["Type"] | null, FsError> =>
+	Effect.gen(function* () {
+		if (!(yield* exists(file))) return null;
+		const text = yield* readText(file);
+		return yield* Schema.decodeUnknownEffect(schema)(parseJson(text)).pipe(Effect.orDie);
+	});
 
 /** Entries of the real agent dir that never go into a copy. */
 const SKIP = (name: string) =>
@@ -129,24 +171,23 @@ export interface Route {
 
 /** Point every provider base URL in this copy's models.json at the limiter. */
 export const routeModels = (dir: string, runId: string, limiter: Limiter, extra: Route[]): Effect.Effect<void, FsError> =>
-	fsTry(() => routeModelsSync(dir, runId, limiter, extra));
-
-function routeModelsSync(dir: string, runId: string, limiter: Limiter, extra: Route[]): void {
-	const p = join(dir, "models.json");
-	let cfg: { providers?: Record<string, { baseUrl?: string; models?: Array<{ baseUrl?: string }> }> } = {};
-	if (existsSync(p)) cfg = JSON.parse(readFileSync(p, "utf8"));
-	cfg.providers ??= {};
-	for (const [prov, pc] of Object.entries(cfg.providers)) {
-		if (pc.baseUrl) pc.baseUrl = limiter.baseUrlFor(runId, prov, pc.baseUrl);
-		for (const m of pc.models ?? []) if (m.baseUrl) m.baseUrl = limiter.baseUrlFor(runId, prov, m.baseUrl);
-	}
-	for (const r of extra) {
-		const pc = (cfg.providers[r.provider] ??= {});
-		if (!pc.baseUrl) pc.baseUrl = limiter.baseUrlFor(runId, r.provider, r.baseUrl);
-	}
-	if (existsSync(p)) unlinkSync(p); // the copy may be a reflink/hardlink: never write through
-	writeFileSync(p, JSON.stringify(cfg, null, 1));
-}
+	Effect.gen(function* () {
+		const p = join(dir, "models.json");
+		const cfg = (yield* readChecked(p, ModelsFile)) ?? {};
+		const via = (prov: string, url: string) => limiter.baseUrlFor(runId, prov, url);
+		const providers: Record<string, Record<string, unknown> & { baseUrl?: string }> = {};
+		for (const [prov, pc] of Object.entries(cfg.providers ?? {}))
+			providers[prov] = {
+				...pc,
+				...(pc.baseUrl ? { baseUrl: via(prov, pc.baseUrl) } : {}),
+				...(pc.models ? { models: pc.models.map((m) => (m.baseUrl ? { ...m, baseUrl: via(prov, m.baseUrl) } : m)) } : {}),
+			};
+		for (const r of extra) if (!providers[r.provider]?.baseUrl) providers[r.provider] = { ...providers[r.provider], baseUrl: via(r.provider, r.baseUrl) };
+		yield* fsTry(() => {
+			if (existsSync(p)) unlinkSync(p); // the copy may be a reflink/hardlink: never write through
+			writeFileSync(p, JSON.stringify({ ...cfg, providers }, null, 1));
+		});
+	});
 
 /** The user's real pi + one overlay, for one worker run. */
 export const makeProbeAgent = (
@@ -217,25 +258,28 @@ function configHashSync(realDir: string): Record<string, string> {
  * settings.json may list local packages/extensions by a path relative to the settings file.
  * In a copy that path points somewhere else, so make it absolute against the real dir.
  */
-export const absolutizeLocalPaths = (dir: string, realDir: string): Effect.Effect<void, FsError> => fsTry(() => absolutizeLocalPathsSync(dir, realDir));
-
-function absolutizeLocalPathsSync(dir: string, realDir: string): void {
-	const p = join(dir, "settings.json");
-	if (!existsSync(p)) return;
-	const s = JSON.parse(readFileSync(p, "utf8")) as Record<string, unknown>;
-	let changed = false;
-	const fix = (v: unknown): unknown => {
-		if (typeof v === "string" && (v.startsWith("./") || v.startsWith("../"))) {
-			changed = true;
-			return resolvePath(realDir, v);
+export const absolutizeLocalPaths = (dir: string, realDir: string): Effect.Effect<void, FsError> =>
+	Effect.gen(function* () {
+		const p = join(dir, "settings.json");
+		const s = yield* readChecked(p, SettingsFile);
+		if (!s) return;
+		let changed = false;
+		const fix = (v: unknown): unknown => {
+			if (typeof v === "string" && (v.startsWith("./") || v.startsWith("../"))) {
+				changed = true;
+				return resolvePath(realDir, v);
+			}
+			if (v && typeof v === "object" && !Array.isArray(v) && "source" in v && typeof v.source === "string") return { ...v, source: fix(v.source) };
+			return v;
+		};
+		const next: Record<string, unknown> = { ...s };
+		for (const k of ["packages", "extensions", "skills", "prompts", "themes"]) {
+			const list = s[k];
+			if (Array.isArray(list)) next[k] = list.map(fix);
 		}
-		if (v && typeof v === "object" && !Array.isArray(v) && typeof (v as { source?: unknown }).source === "string")
-			return { ...(v as object), source: fix((v as { source: string }).source) };
-		return v;
-	};
-	for (const k of ["packages", "extensions", "skills", "prompts", "themes"]) if (Array.isArray(s[k])) s[k] = (s[k] as unknown[]).map(fix);
-	if (changed) {
-		unlinkSync(p);
-		writeFileSync(p, JSON.stringify(s, null, 2));
-	}
-}
+		if (!changed) return;
+		yield* fsTry(() => {
+			unlinkSync(p);
+			writeFileSync(p, JSON.stringify(next, null, 2));
+		});
+	});
