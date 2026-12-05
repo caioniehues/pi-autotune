@@ -14,6 +14,8 @@
   because they changed the files.
 - The check for grader material now reads every file in a model's workspace. Before, it
   skipped files of 5 MB or more.
+- `/learn undo` also removes the empty folders that the apply created (for example
+  `skills/`).
 
 ## [0.1.0] - 2026-11-19
 

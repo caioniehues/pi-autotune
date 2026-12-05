@@ -262,6 +262,7 @@ test("install and undo: backup restores files; later user edits outside the bloc
 	undo(p); // back to nothing
 	assert.equal(readFileSync(join(agent, "APPEND_SYSTEM.md"), "utf8"), "Mine, edited.\n");
 	assert.ok(!existsSync(join(agent, "skills", "one")));
+	assert.ok(!existsSync(join(agent, "skills")), "folders the installs created are removed");
 	assert.match(undo(p), /Nothing to undo/);
 });
 

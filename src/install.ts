@@ -73,8 +73,10 @@ export function undo(p: Paths): string {
 function pruneEmpty(root: string, rel: string): void {
 	while (rel && rel !== ".") {
 		const d = join(root, rel);
-		if (!existsSync(d) || readdirSync(d).length) return;
-		rmdirSync(d);
+		if (existsSync(d)) {
+			if (readdirSync(d).length) return;
+			rmdirSync(d);
+		}
 		rel = dirname(rel);
 	}
 }
