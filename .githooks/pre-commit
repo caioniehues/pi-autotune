@@ -1,0 +1,24 @@
+#!/bin/sh
+# Typecheck and test exactly what is staged, so a partial commit is checked as it will be committed.
+# Enable once per clone: git config core.hooksPath .githooks
+set -e
+root=$(git rev-parse --show-toplevel)
+cache="${XDG_CACHE_HOME:-$HOME/.cache}"
+mkdir -p "$cache"
+dir=$(mktemp -d "$cache/pi-autotune-precommit.XXXXXX")
+trap 'rm -rf "$dir"' EXIT INT TERM
+git checkout-index -a --prefix="$dir/"
+ln -s "$root/node_modules" "$dir/node_modules"
+# Git exports GIT_INDEX_FILE and others to hooks; the tests run git in their own folders.
+for v in $(env | sed -n 's/^\(GIT_[A-Za-z_]*\)=.*/\1/p'); do unset "$v"; done
+cd "$dir"
+if ! npx tsc --noEmit >"$dir/.typecheck.log" 2>&1; then
+	echo "pre-commit: typecheck failed on the staged files:" >&2
+	tail -30 "$dir/.typecheck.log" >&2
+	exit 1
+fi
+if ! npm test >"$dir/.test.log" 2>&1; then
+	echo "pre-commit: tests failed on the staged files:" >&2
+	grep -E '✖|Error|ℹ (pass|fail)' "$dir/.test.log" | head -30 >&2
+	exit 1
+fi

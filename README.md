@@ -187,4 +187,5 @@ npm install
 npm test          # unit tests, no model calls
 npm run typecheck
 pi -e ./src/index.ts
+git config core.hooksPath .githooks   # once per clone: check each commit's staged files
 ```
