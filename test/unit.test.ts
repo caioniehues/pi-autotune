@@ -316,6 +316,17 @@ test("undo removes only the folders the install created", () => {
 	assert.deepEqual(readdirSync(join(agent, "skills")), [], "the empty skills/ folder the user had stays");
 });
 
+test("undo of a backup that recorded no folders removes the empty folders on the touched paths", () => {
+	const agent = tmp();
+	const p: Paths = { agentDir: agent, state: join(agent, "pi-autotune"), work: tmp() };
+	const inst = sync(install(p, { "APPEND_SYSTEM.md": "Use the `one` skill when 1.", "skills/one/SKILL.md": skill("one") }, "j1"));
+	const manifest = join(inst.backup, "manifest.json");
+	const { dirs: _, ...legacy } = JSON.parse(readFileSync(manifest, "utf8"));
+	writeFileSync(manifest, JSON.stringify(legacy));
+	sync(undo(p));
+	assert.ok(!existsSync(join(agent, "skills")), "skills/one and the empty skills/ are removed");
+});
+
 test("limiter caps in-flight requests per provider and records queue time", async () => {
 	let inflight = 0;
 	let peak = 0;

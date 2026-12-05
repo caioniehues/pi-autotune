@@ -11,7 +11,7 @@ const BackupManifest = Schema.Struct({
 	created: Schema.String,
 	/** rel path -> whether it existed before the change (and so has a copy under files/). */
 	files: Schema.Record(Schema.String, Schema.Boolean),
-	/** Folders the change created, deepest first. Older backups have none recorded. */
+	/** Folders the change created, deepest first. Missing in backups made by 0.1.0. */
 	dirs: Schema.optionalKey(Schema.Array(Schema.String)),
 	previous: Schema.NullOr(InstalledFile),
 });
@@ -30,11 +30,23 @@ function touchedPaths(...trees: Tree[]): string[] {
 	return [...s].sort();
 }
 
+/**
+ * For a backup that recorded no folders: every folder on the way to a touched file, deepest
+ * first. Undo then removes those that are empty, including any that existed before the install.
+ */
+function legacyDirs(files: Record<string, boolean>): string[] {
+	const out = new Set<string>();
+	for (const rel of Object.keys(files)) for (let d = dirname(rel); d !== "."; d = dirname(d)) out.add(d);
+	return byDepth([...out]);
+}
+
+const byDepth = (dirs: string[]) => dirs.sort((a, b) => b.split("/").length - a.split("/").length || a.localeCompare(b));
+
 /** The folders on the way to `rels` that do not exist in `root`, deepest first. */
 function missingDirs(root: string, rels: string[]): string[] {
 	const out = new Set<string>();
 	for (const rel of rels) for (let d = dirname(rel); d !== "." && !existsSync(join(root, d)); d = dirname(d)) out.add(d);
-	return [...out].sort((a, b) => b.split("/").length - a.split("/").length || a.localeCompare(b));
+	return byDepth([...out]);
 }
 
 /**
@@ -91,7 +103,7 @@ export const undo = (p: Paths): Effect.Effect<string, FsError> =>
 					copyFileSync(join(cur.backup, "files", rel), dst);
 				} else if (existsSync(dst)) unlinkSync(dst);
 			}
-			for (const rel of m.dirs ?? []) {
+			for (const rel of m.dirs ?? legacyDirs(m.files)) {
 				const d = join(p.agentDir, rel);
 				if (existsSync(d) && !readdirSync(d).length) rmdirSync(d);
 			}
