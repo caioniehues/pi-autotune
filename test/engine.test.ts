@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { Effect, Exit, Scope } from "effect";
 import { DEFAULTS, type Paths } from "../src/config.ts";
 import { Job } from "../src/engine.ts";
+import { runJob } from "../src/job.ts";
 import { containment, domainOf, Library, provenance, retiredReason } from "../src/library.ts";
 import * as Limiter from "../src/proxy.ts";
 import { AppLayer, type AppServices } from "../src/runtime.ts";
@@ -159,4 +160,42 @@ test("an editor whose context names grader material is refused before pi starts"
 	} finally {
 		await close();
 	}
+});
+
+test("a whole job: learns from a task, proposes an overlay, measures it on a held-out task, writes the report", async () => {
+	const root = tmp();
+	const agent = tmp();
+	writeFileSync(join(agent, "settings.json"), "{}");
+	const paths: Paths = { agentDir: agent, state: join(agent, "pi-autotune"), work: tmp() };
+	const tasks = loadFolderTasks([task(root, "t1", "Write a script. DISCOVER\n")]);
+	const verifyTasks = loadFolderTasks([task(root, "h1", "Write another script.\n")]);
+	const stages: string[] = [];
+	const started: string[] = [];
+	const r = await go(
+		runJob(
+			{
+				jobId: "job-whole",
+				paths,
+				config: { ...DEFAULTS, concurrency: { fake: 1 }, piCommand: [process.execPath, FAKE] },
+				worker: "fake/worker",
+				improver: "fake/improver",
+				routes: [],
+				tasks,
+				verifyTasks,
+				runs: 1,
+				frozen: Object.fromEntries(verifyTasks.map((t) => [t.id, t.fingerprint()])),
+			},
+			{ log: () => {}, stage: (s) => stages.push(s), task: (no, t) => started.push(`${no}:${t.id}`) },
+		),
+	);
+	assert.deepEqual(started, ["1:t1"]);
+	assert.deepEqual([...new Set(stages)], ["reference", "propose", "probe", "compose", "reflect", "merge", "verify"]);
+	assert.deepEqual(r.owned, {});
+	assert.ok(r.proposed["skills/verify-run/SKILL.md"], "the consolidated overlay carries the learned skill");
+	assert.equal(readFileSync(r.reportPath, "utf8"), r.report);
+	assert.match(r.report, /\*\*t1\*\*: harness changed; lesson saved to the library/);
+	assert.match(r.report, /\+ add {4}skills\/verify-run\/SKILL\.md/);
+	assert.match(r.report, /## Held-out check \(1 runs per arm[\s\S]*\| h1 \| 0% \(0\/1\) \| 100% \(1\/1\) \|/);
+	assert.match(r.report, /## Does the library improve the improvement\?/);
+	assert.ok(!existsSync(join(paths.work, "job-whole", "scratch")), "scratch folders are removed");
 });
